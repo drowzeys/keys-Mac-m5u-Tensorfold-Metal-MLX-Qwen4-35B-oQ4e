@@ -11,9 +11,9 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO=drowzeys/keys-Mac-m5u-Tensorfold-Metal-MLX-Qwen4-35B-oQ4e
-TAG=v1.0
-BUNDLE=tf-qwen4-35b-oq4e-macos-arm64-v1.0.tar.gz
-BUNDLE_SHA256=104ce5408cc906b3f80f337ff69bab4ba1e736c01af6251f5150d2a84c1db199
+TAG=v1.1
+BUNDLE=tf-qwen4-35b-oq4e-macos-arm64-v1.1.tar.gz
+BUNDLE_SHA256=03ad0b0f59f778acb0db5fdf690f9cc1b6b0e913a3b4c38f3c4ca581aaa4a3b3
 BUILD=0; START=1; DFLASH=0; DOWNLOAD=1; MODELS="${MODELS:-$HERE/models}"
 while [ $# -gt 0 ]; do case "$1" in
   --build) BUILD=1 ;; --no-start) START=0 ;; --dflash2) DFLASH=1 ;; --no-download) DOWNLOAD=0 ;;
@@ -46,7 +46,7 @@ else
   echo "$BUNDLE_SHA256  $W/$BUNDLE" | shasum -a 256 -c -
   tar -xzf "$W/$BUNDLE" -C "$W"
   mkdir -p "$HERE/bin"
-  cp "$W"/tf-qwen4-35b-oq4e-macos-arm64-v1.0/bin/tensorfold-native "$HERE/bin/tensorfold-native.new"
+  cp "$W"/tf-qwen4-35b-oq4e-macos-arm64-v1.1/bin/tensorfold-native "$HERE/bin/tensorfold-native.new"
   mv -f "$HERE/bin/tensorfold-native.new" "$HERE/bin/tensorfold-native"
   rm -rf "$W"
 fi

@@ -1,7 +1,7 @@
 From a439fda3803449888b299783b0eaa38c5e8c4923 Mon Sep 17 00:00:00 2001
 From: drowzeys <264866615+drowzeys@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 12:38:27 -0500
-Subject: [PATCH 3/4] qwen4 Metal: oMLX mixed-width checkpoints and the stored
+Subject: [PATCH 3/6] qwen4 Metal: oMLX mixed-width checkpoints and the stored
  MTP head as the draft source
 
 4-, 6- and 8-bit affine recipes a module, the sharded n-gram table, the checkpoint's own draft head through the

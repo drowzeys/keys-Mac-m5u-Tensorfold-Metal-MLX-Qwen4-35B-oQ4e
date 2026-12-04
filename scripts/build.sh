@@ -19,10 +19,11 @@ if [ ! -d "$WORK/TensorFold/.git" ]; then
 fi
 cd "$WORK/TensorFold"
 LAST="$(sed -n 's/^Subject: \[PATCH[^]]*\] //p' "$(ls "$HERE"/patches/*.patch | tail -1)" | head -1)"
-if [ "$(git log -1 --format=%s)" != "$LAST" ]; then
-  git checkout -q "$BASE"
-  git -c user.name=recipe -c user.email=recipe@localhost am "$HERE"/patches/*.patch
-fi
+case "$(git log -1 --format=%s)" in
+  "$LAST"*) ;;   # the last patch is already on top
+  *) git checkout -q "$BASE"
+     git -c user.name=recipe -c user.email=recipe@localhost am "$HERE"/patches/*.patch ;;
+esac
 "$ZIG" build native -Doptimize=fast
 mkdir -p "$HERE/bin"
 cp zig-out/native/bin/tensorfold-native "$HERE/bin/tensorfold-native.new"

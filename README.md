@@ -5,12 +5,13 @@ Mac with the [TensorFold](https://github.com/ashhart/TensorFold) native Metal en
 Python at run time), using the checkpoint's own MTP head as the draft source, behind an OpenAI-compatible API.
 
 **This recipe is currently slower than [oMLX](https://github.com/jundot/omlx) on the same checkpoint.** oMLX 0.8.5
-with Lightning MTP decodes about twice as fast and reads prompts three to four times as fast (numbers below). If
+with Lightning MTP decodes about 1.6 to 1.9 times as fast and reads prompts about three to three and a half times
+as fast (numbers below). If
 speed is what you need today, use oMLX. This repository is for people who want this model on TensorFold's engine:
 exact drafted output, several streams in one server, and a single static binary.
 
 Upstream TensorFold (commit `c05d9ff3`) does not load this checkpoint on Metal: its Flash Next engine replays one
-recorded shape (2560 wide, 48 layers). This repository carries four patches that teach TensorFold's runtime-shaped
+recorded shape (2560 wide, 48 layers). This repository carries six patches that teach TensorFold's runtime-shaped
 Qwen4 path routed experts, oMLX's mixed-width quantisation, the stored MTP head and a DFlash2 drafter, plus a
 prebuilt binary.
 
@@ -18,16 +19,16 @@ prebuilt binary.
 
 Mac Studio, M5 Ultra, 256 GB, macOS 27.2.1. 65,536-token context, prompt cache off, thinking on. 600 generated
 tokens per request, two passes, tok/s counted by the server after the first token. Measured 2026-12-04 with
-`scripts/bench.py` on the released binary; every number in the first three columns is from that one run.
+`scripts/bench.py` on the released v1.1 binary; every number in the first three columns is from that one run.
 
 | Request | Plain | **MTP head (default)** | DFlash2 | oMLX 0.8.5 Lightning MTP |
 |---|---:|---:|---:|---:|
-| Rust function, greedy | 103.0–103.8 | **137.3–144.3** | 80.3–115.1 | 270 |
-| Rust function, sampled | 98.5–98.7 | **106.7–118.9** | 82.9–84.9 | 216–218 |
-| 300-word essay, greedy | 103.3–103.6 | **109.8–116.4** | 81.4–94.3 | 224 |
-| 300-word essay, sampled | 98.4 | **96.5–105.5** | 81.2–98.3 | 193–215 |
-| After a 2.3k-token prompt, greedy (300 tokens) | 97.0–97.8 | **133.4–137.5** | 102.4–107.0 | not measured |
-| After a 15.3k-token prompt, greedy (300 tokens) | 97.6–100.1 | **127.1–129.8** | 101.6–110.0 | not measured |
+| Rust function, greedy | 102.3–103.0 | **151.2–156.9** | 90.0–135.1 | 270 |
+| Rust function, sampled | 98.2–98.4 | **128.8–132.2** | 89.0–89.9 | 216–218 |
+| 300-word essay, greedy | 103.0–103.1 | **117.6** | 82.4–102.1 | 224 |
+| 300-word essay, sampled | 97.9–98.1 | **119.6–125.0** | 86.7–99.1 | 193–215 |
+| After a 2.3k-token prompt, greedy (300 tokens) | 98.1–99.6 | **153.9–156.0** | 108.5–114.2 | not measured |
+| After a 15.3k-token prompt, greedy (300 tokens) | 97.6–98.0 | **143.3–151.1** | 124.8–130.6 | not measured |
 
 "Sampled" is the model card's setting: temperature 1.0, top_p 0.95, top_k 20. The oMLX column is oMLX 0.8.5 serving
 the same checkpoint with its Lightning MTP on a different machine (a 512 GB Mac), same two prompts and token
@@ -35,41 +36,44 @@ count; it is the faster existing option and is shown for that reason.
 
 | | Plain | MTP head | DFlash2 | oMLX 0.8.5 |
 |---|---:|---:|---:|---:|
-| Cold prefill, 2,324 prompt tokens | 2,480–2,592 tok/s | 2,437–2,550 | 705–2,398 | 8,047 (2.2k prompt) |
-| Cold prefill, 15,275 prompt tokens | 2,513–2,557 tok/s | 2,468–2,511 | 1,325–2,516 | 10,237 (16.8k prompt) |
-| First token, 2.3k / 15.3k prompt | 0.9 s / 6.0–6.1 s | 0.9–1.0 s / 6.1–6.2 s | 1.0–3.3 s / 6.1–11.5 s | not measured |
+| Cold prefill, 2,324 prompt tokens | 2,805–2,925 tok/s | 2,659–2,885 | 682–2,672 | 8,047 (2.2k prompt) |
+| Cold prefill, 15,275 prompt tokens | 2,845–2,898 tok/s | 2,733–2,844 | 1,414–2,842 | 10,237 (16.8k prompt) |
+| First token, 2.3k / 15.3k prompt | 0.8 s / 5.3–5.4 s | 0.8–0.9 s / 5.4–5.6 s | 0.9–3.4 s / 5.4–10.8 s | not measured |
 
-- The MTP head keeps 1.15–2.48 tokens per round on these prompts (2.0–2.1 on greedy code); oMLX reports 2.0–2.45
-  tokens per cycle. A round here costs about 15 ms against roughly 8 ms there, which is most of the decode gap.
+- The MTP head keeps 1.48–2.36 tokens per round on these prompts (2.2 on greedy code); oMLX reports 2.0–2.45
+  tokens per cycle. A round here costs about 14 ms against roughly 8 ms there, which is most of the decode gap.
 - With DFlash2 the first long prompt after a load was about half as fast as the second (the low ends above).
-- Load takes 4–7 s with the files in the page cache; the server holds about 58 GiB resident with the MTP head.
+- Load takes 4–15 s with the files in the page cache; the server holds about 58 GiB resident with the MTP head.
 - The two long prompts are Python standard-library sources, so their length depends on the Python that runs the
   benchmark (3.9.6 here).
-- Raw rows are in [`results/`](results).
+- Raw rows are in [`results/`](results); the v1.0 rows are in [`results/v1.0/`](results/v1.0).
 
 ### What was checked
 
-On a build of the same source as the release binary (the release commit plus debug switches that are off by
-default):
+On the released v1.1 binary itself:
 
 - **Drafted output equals plain output.** Greedy replies with the MTP head are token-for-token identical to
   `--no-drafts` on seven prompts with thinking on (code, maths, factual, translation, essay, a 2.2k-token and a
-  16.8k-token summarisation) and on three short prompts without thinking.
+  16.8k-token summarisation) and on three short prompts without thinking. With DFlash2 the same seven prompts are
+  identical too.
 - **Concurrent equals solo** (four streams) and **resumed equals fresh** (a second chat turn answered from the
-  prompt cache against the same turn computed from scratch).
+  prompt cache against the same turn computed from scratch), both with the MTP head.
+- The bundle runs after extraction to a fresh directory, and a fresh clone of upstream with these patches builds
+  and serves through `scripts/build.sh`, `scripts/serve.sh` and `scripts/bench.py`.
+
+On a build of the same source plus debug switches that are off by default:
+
 - **Against oMLX:** teacher-forced on 64-token greedy replies of oMLX 0.8.5 for twelve prompts, the top token matches
   at 733 of 759 positions. `mlx-lm` (pull request 2141) on the same checkpoint scores 735 of 759 against the same
   replies, so the remaining differences are near-ties between implementations, not a fault of one of them.
 - TensorFold's `test-qwen4-host` step passes on the release commit.
-- The release bundle runs after extraction to a fresh directory, and a fresh clone of upstream with these patches
-  builds and serves through `scripts/build.sh`, `scripts/serve.sh` and `scripts/bench.py`.
 
 ### What was not checked
 
 - TensorFold's full `zig build test` suite, its Metal device tests, and registration of the new kernels in its
   kernel-contract registry. Only `test-qwen4-host` was run.
-- The three gates above with the DFlash2 drafter on this checkpoint (an earlier build passed drafted-equals-plain
-  with DFlash2 on the 6-bit conversion of the model).
+- Concurrent-equals-solo and resumed-equals-fresh with the DFlash2 drafter.
+- Latency of one stream while another reads a long prompt (see Limits).
 - Vision input (the engine is text-only for this model), contexts above 65,536 tokens, structured output
   (`libtfgrammar` is not in the bundle) and any Mac other than the one named above.
 - oMLX on the same 256 GB machine: its numbers come from the 512 GB one.
@@ -87,7 +91,7 @@ cd keys-Mac-m5u-Tensorfold-Metal-MLX-Qwen4-35B-oQ4e
 That downloads the checkpoint (33 GiB) and three tokenizer files from
 [`mlx-community/Qwen4-35B-A3B-6bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-6bit), installs the prebuilt
 server from the
-[`v1.0` release](https://github.com/drowzeys/keys-Mac-m5u-Tensorfold-Metal-MLX-Qwen4-35B-oQ4e/releases/tag/v1.0)
+[`v1.1` release](https://github.com/drowzeys/keys-Mac-m5u-Tensorfold-Metal-MLX-Qwen4-35B-oQ4e/releases/tag/v1.1)
 (10 MB, SHA-256 pinned in the script) and starts it on `http://127.0.0.1:8056/v1`.
 
 ```sh
@@ -134,11 +138,17 @@ other models were not re-tested on the patched build.
    kernels, routed experts sorted by expert so each expert's weights are read once per window, recurrent layers in
    chained sub-calls that keep only the window's last state, and the draft head's history written from keys alone.
    This took cold prefill from about 540 to about 2,500 tok/s.
+5. **Verify rows share one walk of the weights.** A round's two to four rows read each stored projection row once,
+   so an extra verified row costs about 1.1 ms instead of 2.2 and the depth rule drafts further.
+6. **Prompt windows of 2,048 rows**, which fill the expert tiles: about 2,800 tok/s.
 
 Settled by measurement, not from reference source: the input DFlash2 reads (the state after a layer as the next
 layer's attention reads it).
 
 ## Limits
+
+- **A prompt window holds the GPU for about 0.7 s.** While one stream reads a long prompt, another stream's decode
+  and a cancel wait that long. Latency with several streams was not measured.
 
 - **The MTP head's history is not saved with a prompt state.** After a resume from the prompt cache the head starts
   its history at the resume point, so the first drafts after a resume are accepted less often. The reply is
@@ -152,6 +162,13 @@ layer's attention reads it).
 - Text only. No expert pruning, no routing change and no requantisation of the weights.
 - Measured on one machine: Mac Studio, M5 Ultra, 256 GB, macOS 27.2.1 (Xcode 27.2). The prompt kernels need the
   GPU's tensor units; other Apple Silicon generations were not tried.
+
+## Changes
+
+- **v1.1:** verify rows share one walk of the weights, and prompt windows grow from 512 to 2,048 rows. All gates
+  were re-run on the v1.1 binary, with DFlash2 added to drafted-equals-plain.
+- **v1.0:** first release. MTP head 137–144 tok/s on greedy Rust and 110–116 on the greedy essay; cold prefill about
+  2,450–2,550 tok/s.
 
 ## Credits
 

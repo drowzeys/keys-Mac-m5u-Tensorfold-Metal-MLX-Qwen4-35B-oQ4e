@@ -1,7 +1,7 @@
 From 6feb476d863aaf5445e8f48222ea261f264a0ea9 Mon Sep 17 00:00:00 2001
 From: drowzeys <264866615+drowzeys@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 12:38:27 -0500
-Subject: [PATCH 2/4] qwen4 Metal: DFlash2 drafts for routed Qwen4 through the
+Subject: [PATCH 2/6] qwen4 Metal: DFlash2 drafts for routed Qwen4 through the
  shared draft runtime
 
 The target records the tapped layers' states, the drafter borrows its embedding and output head, and the block

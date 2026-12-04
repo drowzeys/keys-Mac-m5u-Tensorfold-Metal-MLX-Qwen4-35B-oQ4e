@@ -1,0 +1,155 @@
+From c36dc56d522db303e1c14bd0f7650ef65f6550f1 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:29:49 -0500
+Subject: [PATCH 5/6] qwen4 Metal: a verify round's two to four rows share one
+ walk of each stored projection row
+
+---
+ .../metal/core/affine_chunk_rows.metal        | 21 +++++++++++++++
+ zig/kernels/metal/core/affine_chunks.h        | 26 +++++++++++++++++++
+ zig/src/families/qwen4/metal_chunks.zig       | 23 ++++++++++------
+ 3 files changed, 62 insertions(+), 8 deletions(-)
+
+diff --git a/zig/kernels/metal/core/affine_chunk_rows.metal b/zig/kernels/metal/core/affine_chunk_rows.metal
+index 9350900b..3bd04ed6 100644
+--- a/zig/kernels/metal/core/affine_chunk_rows.metal
++++ b/zig/kernels/metal/core/affine_chunk_rows.metal
+@@ -44,3 +44,24 @@ using namespace metal;
+     for (int i = 0; i < p.lanes / 32; i++) total += part[i];
+     out[ulong(row) * p.out_stride + p.out_offset + col] = ac_round(total);
+ }
++
++// ((n + 3) / 4, 1) groups of 128: a verify round's R rows from one walk of each stored row, R compiled in.
++#define TF_ROUND_KERNEL(R, NAME) \
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void NAME( \
++    device const ushort* x [[buffer(0)]], device const uint* w [[buffer(1)]], \
++    device const uchar* s [[buffer(2)]], device const uchar* b [[buffer(3)]], \
++    device ushort* out [[buffer(4)]], constant TfAffineChunks& p [[buffer(5)]], \
++    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) { \
++    const int lane = lid & 31, col = int(group.x) * 4 + int(lid >> 5); \
++    if (col >= p.n) return; \
++    float partial[R]; \
++    ac_lane_rows<R>(x, p.x_stride, w, s, b, ulong(col), p.k, p.group_shift, p.scale_kind, lane, TF_BITS, partial); \
++    for (int r = 0; r < R; r++) { \
++        const float total = ac_reduce(partial[r]); \
++        if (lane == 0) out[ulong(r) * p.out_stride + p.out_offset + col] = ac_round(total); \
++    } \
++}
++TF_ROUND_KERNEL(2, tf_affine_chunk_round2)
++TF_ROUND_KERNEL(3, tf_affine_chunk_round3)
++TF_ROUND_KERNEL(4, tf_affine_chunk_round4)
++#undef TF_ROUND_KERNEL
+diff --git a/zig/kernels/metal/core/affine_chunks.h b/zig/kernels/metal/core/affine_chunks.h
+index 32a3844c..285d7b09 100644
+--- a/zig/kernels/metal/core/affine_chunks.h
++++ b/zig/kernels/metal/core/affine_chunks.h
+@@ -90,6 +90,32 @@ inline float ac_lane(device const ushort* x, device const uint* w, device const
+     }
+     return partial;
+ }
++// AC_STEP for R input rows `stride` apart: the code is decoded once, each row keeps its own running terms.
++#define AC_STEP_ROWS(i) { const float q = float(ac_code(w0, w1, w2, w3, i, bits)); \
++    for (int r = 0; r < R; r++) { const float xv = ac_bf(cx[r * stride + i]); dq[r] = fma(q, xv, dq[r]); sum[r] += xv; } }
++// ac_lane for R rows in one walk of the stored row, R a constant: every row's partial keeps ac_lane's arithmetic.
++template <int R>
++inline void ac_lane_rows(device const ushort* x, int stride, device const uint* w, device const uchar* s,
++                         device const uchar* b, ulong col, int k, int group_shift, int kind, int lane, int bits,
++                         thread float* partial) {
++    const int chunks = k >> 4, words = bits >> 1;
++    device const uint* row = w + col * ulong(chunks * words);
++    const ulong meta = col * ulong(k >> group_shift);
++    for (int r = 0; r < R; r++) partial[r] = 0.0f;
++    for (int c = lane; c < chunks; c += 32) {
++        device const uint* cw = row + c * words;
++        device const ushort* cx = x + c * 16;
++        const uint w0 = cw[0], w1 = cw[1], w2 = bits > 4 ? cw[2] : 0u, w3 = bits > 6 ? cw[3] : 0u;
++        float dq[R], sum[R];
++        for (int r = 0; r < R; r++) { dq[r] = 0.0f; sum[r] = 0.0f; }
++        AC_STEP_ROWS(0) AC_STEP_ROWS(1) AC_STEP_ROWS(2) AC_STEP_ROWS(3) AC_STEP_ROWS(4) AC_STEP_ROWS(5)
++        AC_STEP_ROWS(6) AC_STEP_ROWS(7) AC_STEP_ROWS(8) AC_STEP_ROWS(9) AC_STEP_ROWS(10) AC_STEP_ROWS(11)
++        AC_STEP_ROWS(12) AC_STEP_ROWS(13) AC_STEP_ROWS(14) AC_STEP_ROWS(15)
++        const ulong g = meta + ulong((c << 4) >> group_shift);
++        const float scale = ac_meta(s, g, kind), bias = ac_meta(b, g, kind);
++        for (int r = 0; r < R; r++) partial[r] += scale * dq[r] + bias * sum[r];
++    }
++}
+ // The lanes of one simdgroup in a fixed pairing order.
+ inline float ac_reduce(float partial) {
+     for (uint offset = 16; offset; offset >>= 1) partial += simd_shuffle_xor(partial, offset);
+diff --git a/zig/src/families/qwen4/metal_chunks.zig b/zig/src/families/qwen4/metal_chunks.zig
+index ec211045..3600e412 100644
+--- a/zig/src/families/qwen4/metal_chunks.zig
++++ b/zig/src/families/qwen4/metal_chunks.zig
+@@ -5,8 +5,12 @@ pub const header = @embedFile("../../../kernels/metal/core/affine_chunks.h");
+ pub const marker = "// TF_AFFINE_CHUNKS_HEADER";
+ pub const Params = extern struct { rows: c_int, n: c_int, k: c_int, x_stride: c_int, out_stride: c_int, out_offset: c_int, scale_kind: c_int, group_shift: c_int, bits: c_int, lanes: c_int = 32, reserved1: c_int = 0, reserved2: c_int = 0 };
+ pub const widths = [_]u8{ 4, 6, 8 };
++/// The round kernels take a verify round's two to four rows in one walk of each stored row.
++pub const kernels = [_][]const u8{ "tf_affine_chunk_rows", "tf_affine_chunk_wide", "tf_affine_chunk_round2", "tf_affine_chunk_round3", "tf_affine_chunk_round4" };
++/// The most rows a round kernel is compiled for.
++pub const round_rows = 4;
+ /// `prelude ++ body` compiled once a code width: TF_BITS and each of `kernels` renamed with the width's suffix.
+-pub fn specialize(a: std.mem.Allocator, prelude: []const u8, body: []const u8, kernels: []const []const u8) ![]u8 {
++pub fn specialize(a: std.mem.Allocator, prelude: []const u8, body: []const u8, named: []const []const u8) ![]u8 {
+     var arena = std.heap.ArenaAllocator.init(a);
+     defer arena.deinit();
+     const mem = arena.allocator();
+@@ -14,10 +18,10 @@ pub fn specialize(a: std.mem.Allocator, prelude: []const u8, body: []const u8, k
+     try parts.append(mem, prelude);
+     for (widths) |width| {
+         try parts.append(mem, try std.fmt.allocPrint(mem, "\n#define TF_BITS {d}\n", .{width}));
+-        for (kernels) |name| try parts.append(mem, try std.fmt.allocPrint(mem, "#define {s} {s}_{d}\n", .{ name, name, width }));
++        for (named) |name| try parts.append(mem, try std.fmt.allocPrint(mem, "#define {s} {s}_{d}\n", .{ name, name, width }));
+         try parts.append(mem, body);
+         try parts.append(mem, "\n#undef TF_BITS\n");
+-        for (kernels) |name| try parts.append(mem, try std.fmt.allocPrint(mem, "#undef {s}\n", .{name}));
++        for (named) |name| try parts.append(mem, try std.fmt.allocPrint(mem, "#undef {s}\n", .{name}));
+     }
+     return std.mem.concat(a, u8, parts.items);
+ }
+@@ -34,7 +38,7 @@ pub fn source(a: std.mem.Allocator) ![]u8 {
+     const at = std.mem.indexOf(u8, wrapper, marker).?;
+     const prelude = try std.mem.concat(a, u8, &.{ wrapper[0..at], header });
+     defer a.free(prelude);
+-    return specialize(a, prelude, wrapper[at + marker.len ..], &.{ "tf_affine_chunk_rows", "tf_affine_chunk_wide" });
++    return specialize(a, prelude, wrapper[at + marker.len ..], &kernels);
+ }
+ /// True for a stored projection these kernels read: affine codes in whole 16-code chunks under 32/64/128 groups.
+ pub fn serves(p: wo.Params) bool {
+@@ -55,7 +59,7 @@ pub fn Kernels(comptime metal: type) type {
+         const Self = @This();
+         pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
+         device: metal.Device,
+-        pipes: [2 * widths.len]metal.Pipeline = undefined,
++        pipes: [kernels.len * widths.len]metal.Pipeline = undefined,
+         count: usize = 0,
+         pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
+             const text = try source(a);
+@@ -64,7 +68,7 @@ pub fn Kernels(comptime metal: type) type {
+             defer lib.deinit();
+             var out: Self = .{ .device = device };
+             errdefer out.deinit();
+-            for ([_][]const u8{ "tf_affine_chunk_rows", "tf_affine_chunk_wide" }) |kernel| for (widths) |width| {
++            for (kernels) |kernel| for (widths) |width| {
+                 var name: [64]u8 = undefined;
+                 const pipe = try metal.Pipeline.init(device, lib, try std.fmt.bufPrint(&name, "{s}_{d}", .{ kernel, width }), false);
+                 out.pipes[out.count] = pipe;
+@@ -104,10 +108,13 @@ pub fn Kernels(comptime metal: type) type {
+             const wide = width >= wide_from and lanes % 32 == 0 and k.pipes[widths.len + index(stored)].maxThreads() >= lanes;
+             var q = p;
+             if (wide) q.lanes = @intCast(lanes);
+-            e.setPipeline(k.pipes[if (wide) widths.len + index(stored) else index(stored)]);
++            // A verify round's few rows share one walk of the weights; one row, wide inputs and wider windows keep
++            // a grid row each.
++            const round = !wide and rows >= 2 and rows <= round_rows;
++            e.setPipeline(k.pipes[(if (round) rows else @as(usize, @intFromBool(wide))) * widths.len + index(stored)]);
+             for ([_]View{ x, w, s, b, out }, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
+             e.setBytes(std.mem.asBytes(&q), 5);
+-            if (wide) e.dispatchGroups(metal.Size.of(n, rows, 1), metal.Size.of(lanes, 1, 1)) else e.dispatchGroups(metal.Size.of((n + 3) / 4, rows, 1), metal.Size.of(128, 1, 1));
++            if (wide) e.dispatchGroups(metal.Size.of(n, rows, 1), metal.Size.of(lanes, 1, 1)) else e.dispatchGroups(metal.Size.of((n + 3) / 4, if (round) 1 else rows, 1), metal.Size.of(128, 1, 1));
+             e.barrier();
+         }
+     };
+-- 
+2.43.0
+

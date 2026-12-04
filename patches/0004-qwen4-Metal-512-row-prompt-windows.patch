@@ -1,7 +1,7 @@
 From 0fc250d35f221ccb41d4cda3a5cec623ebf8f550 Mon Sep 17 00:00:00 2001
 From: drowzeys <264866615+drowzeys@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 12:38:27 -0500
-Subject: [PATCH 4/4] qwen4 Metal: 512-row prompt windows
+Subject: [PATCH 4/6] qwen4 Metal: 512-row prompt windows
 
 End states only, routed experts by expert on tensor units, the draft head's history by keys alone, one kernel for
 a writeback and the norm that reads it, attention cache rows copied in the compute encoder, faster host table

@@ -1,0 +1,46 @@
+From 48114b6629e14ebcc55a66c5779642dc8f7d35a2 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:29:49 -0500
+Subject: [PATCH 6/6] qwen4 Metal: 2,048-row prompt windows; the draft head
+ takes them 511 rows a pass
+
+---
+ zig/src/families/qwen4/mtp_draft.zig   | 8 ++++++--
+ zig/src/families/qwen4/native_host.zig | 2 +-
+ 2 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/qwen4/mtp_draft.zig b/zig/src/families/qwen4/mtp_draft.zig
+index 055a6cd9..e88d2543 100644
+--- a/zig/src/families/qwen4/mtp_draft.zig
++++ b/zig/src/families/qwen4/mtp_draft.zig
+@@ -77,8 +77,12 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+                 // A prompt window's history rows join by their keys alone; the last row's pass heads the first draft.
+                 var done: usize = 0;
+                 if (item.prompt and f.rows > 1) {
+-                    done = f.rows - 1;
+-                    try d.head.absorb(i, bytes[0 .. done * f.row_bytes], item.follow[0..done], &problem);
++                    // The head reads each residual stream as a row: 511 rows a pass stay inside the kernels' row limits.
++                    while (done < f.rows - 1) {
++                        const n = @min(@as(usize, 511), f.rows - 1 - done);
++                        try d.head.absorb(i, bytes[done * f.row_bytes ..][0 .. n * f.row_bytes], item.follow[done..][0..n], &problem);
++                        done += n;
++                    }
+                 }
+                 while (done < f.rows) {
+                     const n = @min(@as(usize, 16), f.rows - done);
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index b79e4d64..6ff187ed 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -107,7 +107,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                     if (o.lanes_fixed) return error.Qwen4PathDoesNotFit;
+                     continue;
+                 }
+-                var options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .prompt_window = if (comptime @hasField(E.Gpu, "prompt")) 512 else 0, .streams = streams, .budget = room - cache - draw };
++                var options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .prompt_window = if (comptime @hasField(E.Gpu, "prompt")) 2048 else 0, .streams = streams, .budget = room - cache - draw };
+                 options.config_digest = digest;
+                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
+                     if (err == error.Qwen4PathDoesNotFit and !o.lanes_fixed) continue;
+-- 
+2.43.0
+
