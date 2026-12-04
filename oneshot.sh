@@ -5,8 +5,7 @@
 #      oQ4e-mtp repo ships the tokenizer as Python code; the server reads a tokenizer.json) and make the serve folder
 #   3. install the prebuilt server binary from this repo's release (or --build to compile it)
 #   4. start the server with the checkpoint's MTP head as the draft source
-# Usage: ./oneshot.sh [--build] [--dflash2] [--no-download] [--no-start] [--models DIR]
-#   --dflash2      also download RadixArk/Qwen4-35B-A3B-Dflash2 (0.75 GiB) for scripts/serve.sh start --dflash2
+# Usage: ./oneshot.sh [--build] [--no-download] [--no-start] [--models DIR]
 #   --no-download  the checkpoints are already under MODELS; only the tokenizer files are fetched if missing
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -14,18 +13,17 @@ REPO=drowzeys/keys-Mac-m5u-Tensorfold-Metal-MLX-Qwen4-35B-oQ4e
 TAG=v1.1
 BUNDLE=tf-qwen4-35b-oq4e-macos-arm64-v1.1.tar.gz
 BUNDLE_SHA256=03ad0b0f59f778acb0db5fdf690f9cc1b6b0e913a3b4c38f3c4ca581aaa4a3b3
-BUILD=0; START=1; DFLASH=0; DOWNLOAD=1; MODELS="${MODELS:-$HERE/models}"
+BUILD=0; START=1; DOWNLOAD=1; MODELS="${MODELS:-$HERE/models}"
 while [ $# -gt 0 ]; do case "$1" in
-  --build) BUILD=1 ;; --no-start) START=0 ;; --dflash2) DFLASH=1 ;; --no-download) DOWNLOAD=0 ;;
+  --build) BUILD=1 ;; --no-start) START=0 ;; --no-download) DOWNLOAD=0 ;;
   --models) MODELS="$2"; shift ;;
-  *) sed -n 2,10p "$0"; exit 1 ;; esac; shift; done
+  *) sed -n 2,9p "$0"; exit 1 ;; esac; shift; done
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "this recipe is for macOS on Apple Silicon"; exit 1; }
 command -v hf > /dev/null || { echo "the Hugging Face CLI is needed: pip install -U huggingface_hub"; exit 1; }
 mkdir -p "$MODELS"
 M="$MODELS/Qwen4-35B-A3B-oQ4e-mtp"
 if [ "$DOWNLOAD" = 1 ]; then
   hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp --local-dir "$M"
-  [ "$DFLASH" = 1 ] && hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir "$MODELS/Qwen4-35B-A3B-Dflash2"
 fi
 [ -f "$M/config.json" ] || { echo "no checkpoint at $M"; exit 1; }
 T="$MODELS/Qwen4-35B-A3B-6bit-tokenizer"
