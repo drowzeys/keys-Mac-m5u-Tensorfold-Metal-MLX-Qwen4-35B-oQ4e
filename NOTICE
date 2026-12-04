@@ -1,0 +1,15 @@
+keys-Mac-m5u-Tensorfold-Metal-MLX-Qwen4-35B-oQ4e
+A recipe, patch set and prebuilt binary for serving Qwen4-35B-A3B (oQ4e-mtp, MLX) on an Apple Silicon Mac with
+TensorFold's native Metal engine.
+
+The patches in patches/ modify TensorFold (https://github.com/ashhart/TensorFold, Apache-2.0,
+Copyright 2026 TensorFold contributors) at commit c05d9ff3. The release binary is built from that source with the
+patches applied. TensorFold's own NOTICE is reproduced in NOTICE-TensorFold and its third-party notices in
+THIRD_PARTY_NOTICES.md; the release bundle also carries TensorFold's LICENSES/ directory.
+
+How the checkpoint's draft head is driven (what it is fed, how its drafts chain and how verified rows rejoin its
+history) was learned by reading oMLX (https://github.com/jundot/omlx, Apache-2.0, Copyright 2025 oMLX
+contributors). No oMLX code is included; the implementation here is written in Zig and Metal for TensorFold.
+
+This repository is an independent recipe and is not affiliated with or endorsed by the TensorFold project,
+the Qwen team, mlx-community, the oMLX project, Apple or RadixArk. No model weights are distributed here.

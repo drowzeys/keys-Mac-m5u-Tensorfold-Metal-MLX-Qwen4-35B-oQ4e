@@ -1,0 +1,1640 @@
+From 0fc250d35f221ccb41d4cda3a5cec623ebf8f550 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:38:27 -0500
+Subject: [PATCH 4/4] qwen4 Metal: 512-row prompt windows
+
+End states only, routed experts by expert on tensor units, the draft head's history by keys alone, one kernel for
+a writeback and the norm that reads it, attention cache rows copied in the compute encoder, faster host table
+rows, prompt kernels compiled at load.
+---
+ zig/build/qwen4_gdn_host.zig                  |   4 +-
+ zig/kernels/metal/core/hc_enter.metal         |  56 ++++
+ zig/kernels/metal/core/routed_groups.metal    |  50 ++++
+ zig/kernels/metal/core/row_columns.metal      |  14 +
+ zig/src/families/flashnext/hybrid_sources.zig |   9 +-
+ zig/src/families/qwen4/batch_state.zig        |  11 +-
+ zig/src/families/qwen4/batch_state_test.zig   |   6 +
+ zig/src/families/qwen4/cuda_gdn.zig           |   4 +-
+ zig/src/families/qwen4/cuda_gpu.zig           |   2 +-
+ zig/src/families/qwen4/device_weights.zig     |  18 ++
+ zig/src/families/qwen4/engine.zig             |  16 +-
+ zig/src/families/qwen4/gdn_control_source.zig |   2 +-
+ zig/src/families/qwen4/gpu_ops.zig            |  71 ++++-
+ zig/src/families/qwen4/hc_layout.zig          |   2 +-
+ zig/src/families/qwen4/head.zig               |  92 ++++--
+ zig/src/families/qwen4/lanes_adapter.zig      |   4 +-
+ zig/src/families/qwen4/metal_attention.zig    |  36 ++-
+ zig/src/families/qwen4/metal_chunks.zig       |   2 +-
+ zig/src/families/qwen4/metal_gdn.zig          |   4 +-
+ zig/src/families/qwen4/metal_gpu.zig          | 272 ++++++++++++++----
+ zig/src/families/qwen4/metal_grouped.zig      | 157 ++++++++++
+ zig/src/families/qwen4/metal_lanes.zig        |   4 +-
+ zig/src/families/qwen4/metal_ple.zig          |   9 +-
+ zig/src/families/qwen4/metal_routed.zig       |   5 +-
+ zig/src/families/qwen4/mtp_draft.zig          |  13 +-
+ zig/src/families/qwen4/native_admission.zig   |  20 +-
+ zig/src/families/qwen4/native_host.zig        |  13 +-
+ zig/src/families/qwen4/state.zig              |  30 +-
+ zig/src/native/qwen4_metal.zig                |   1 +
+ 29 files changed, 793 insertions(+), 134 deletions(-)
+ create mode 100644 zig/kernels/metal/core/hc_enter.metal
+ create mode 100644 zig/kernels/metal/core/routed_groups.metal
+ create mode 100644 zig/kernels/metal/core/row_columns.metal
+ create mode 100644 zig/src/families/qwen4/metal_grouped.zig
+
+diff --git a/zig/build/qwen4_gdn_host.zig b/zig/build/qwen4_gdn_host.zig
+index 85e3f8a1..8dce2cb0 100644
+--- a/zig/build/qwen4_gdn_host.zig
++++ b/zig/build/qwen4_gdn_host.zig
+@@ -39,12 +39,12 @@ pub fn generate(a: std.mem.Allocator) ![]const u8 {
+             \\  const auto* alog=reinterpret_cast<const float*>(input[4]);
+             \\  const auto* dt=reinterpret_cast<const float*>(input[5]);
+             \\  const auto* nw=reinterpret_cast<const float*>(input[6]);
+-            \\  const float eps=1e-6f; const uint h0=0,norm_round=(flags&4)?0:1,conv_round=(flags&8)?1:0;
++            \\  const float eps=1e-6f; const uint h0=0,norm_round=(flags&4)?0:1,conv_round=(flags&8)?1:0,ends=0;
+             \\  const ulong stride=0;
+             \\  auto* tail=reinterpret_cast<bfloat*>(tail_out);
+             \\  for(uint head=0;head<2;++head) {{
+             \\    Task tasks[1024];
+-            \\    for(uint t=0;t<1024;++t) tasks[t]=qwen4_gdn_chain(p,cs,s,cw,alog,dt,nw,&eps,&rows,reinterpret_cast<bfloat*>(out),tail,reinterpret_cast<float*>(state),h0,stride,norm_round,conv_round,{s}t,t%32,t/32,head);
++            \\    for(uint t=0;t<1024;++t) tasks[t]=qwen4_gdn_chain(p,cs,s,cw,alog,dt,nw,&eps,&rows,reinterpret_cast<bfloat*>(out),tail,reinterpret_cast<float*>(state),h0,stride,norm_round,conv_round,ends,{s}t,t%32,t/32,head);
+             \\    run_tasks(tasks,1024);
+             \\  }}
+             \\}}
+diff --git a/zig/kernels/metal/core/hc_enter.metal b/zig/kernels/metal/core/hc_enter.metal
+new file mode 100644
+index 00000000..f7d0aa80
+--- /dev/null
++++ b/zig/kernels/metal/core/hc_enter.metal
+@@ -0,0 +1,56 @@
++// One hyper-connection entry: a pending branch written back into the residual streams, each stream's partial sums
++// of squares and its normed row, in the order the separate writeback, sums and norm kernels keep.
++// The build prefixes the shared weight-only header under these Metal scalar and pointer definitions.
++#include <metal_stdlib>
++using namespace metal;
++#define TF_INLINE inline
++#define TF_DATA device
++#define TF_INDEX ulong
++#define TF_FROM_BITS as_type<float>
++#define TF_TO_BITS as_type<uint>
++#define TF_LDEXP ldexp
++#define TF_FMA fma
++#define TF_HALF(bits) float(as_type<half>(ushort(bits)))
++// TF_WEIGHT_ONLY_HEADER
++
++struct TfHcEnter {
++    int rows, hidden, streams, round_product;
++    float eps;
++    int reserved0, reserved1, reserved2;
++};
++
++// (streams, rows) groups of 256: thread t holds dims 256 j + t of one stream, simdgroups in the sums kernel's order.
++[[max_total_threads_per_threadgroup(256)]] [[kernel]] void tf_hc_enter(
++    device ushort* h [[buffer(0)]], device const ushort* branch [[buffer(1)]], device const ushort* gate [[buffer(2)]],
++    device const float* nw [[buffer(3)]], device float* ssp [[buffer(4)]], device bfloat* normed [[buffer(5)]],
++    constant TfHcEnter& p [[buffer(6)]], uint t [[thread_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint2 group [[threadgroup_position_in_grid]]) {
++    const int s = int(group.x), r = int(group.y), nt = p.hidden / 256;
++    threadgroup float part[16][8];
++    const ulong base = (ulong(r) * p.streams + s) * p.hidden;
++    const float g = tf_wo_bf(gate[ulong(r) * p.streams + s]);
++    float hv[16];
++    for (int j = 0; j < nt; j++) {
++        const int d = j * 256 + int(t);
++        const float x = tf_wo_bf(branch[ulong(r) * p.hidden + d]), residual = tf_wo_bf(h[base + d]);
++        const ushort bits = tf_wo_round(p.round_product ? residual + tf_wo_bf(tf_wo_round(x * g)) : fma(x, g, residual));
++        h[base + d] = bits;
++        hv[j] = tf_wo_bf(bits);
++        const float ss = simd_sum(hv[j] * hv[j]);
++        if (lane == 0) part[j][sg] = ss;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float total = 0.0f;
++    for (int j = 0; j < nt; j++) {
++        float sum = 0.0f;
++        for (int k = 0; k < 8; k++) sum += part[j][k];
++        if (int(t) == j) ssp[(ulong(r) * nt + j) * p.streams + s] = sum;
++        total += sum;
++    }
++    const float rv = rsqrt(total / float(p.hidden) + p.eps);
++    for (int j = 0; j < nt; j++) {
++        const int d = j * 256 + int(t);
++        normed[base + d] = bfloat((hv[j] * rv) * nw[ulong(s) * p.hidden + d]);
++    }
++}
+diff --git a/zig/kernels/metal/core/routed_groups.metal b/zig/kernels/metal/core/routed_groups.metal
+new file mode 100644
+index 00000000..e1b9f780
+--- /dev/null
++++ b/zig/kernels/metal/core/routed_groups.metal
+@@ -0,0 +1,50 @@
++// A prompt window's routed picks by expert: the sort affine_mm's gathers read, and the weighted sum they feed.
++#include <metal_stdlib>
++using namespace metal;
++
++struct TfGroups {
++    int rows, experts, topk, hidden;
++};
++
++// One thread an expert: offsets[e] = the picks naming an expert below e, the first sorted pick of e.
++[[kernel]] void tf_groups_offsets(
++    device const uint* ids [[buffer(0)]], device int* offsets [[buffer(1)]], constant TfGroups& g [[buffer(2)]],
++    uint e [[thread_position_in_grid]]) {
++    if (int(e) >= g.experts) return;
++    const int picks = g.rows * g.topk;
++    int below = 0;
++    for (int i = 0; i < picks; i++) below += int(ids[i] < e);
++    offsets[e] = below;
++}
++
++// One thread a pick: order[its sorted place] = the pick, by expert and then by pick index.
++[[kernel]] void tf_groups_order(
++    device const uint* ids [[buffer(0)]], device int* order [[buffer(1)]], constant TfGroups& g [[buffer(2)]],
++    uint i [[thread_position_in_grid]]) {
++    const int picks = g.rows * g.topk;
++    if (int(i) >= picks) return;
++    const uint id = ids[i];
++    int at = 0;
++    for (int j = 0; j < picks; j++) at += int(ids[j] < id || (ids[j] == id && j < int(i)));
++    order[at] = int(i);
++}
++
++inline float tf_groups_bf(float x) { return float(bfloat(x)); }
++
++// (hidden, rows) threads: y = bf16(bf16(sum_j weight_j * part_j) + bf16(sigmoid(gate) * shared)), picks in order.
++[[kernel]] void tf_groups_sum(
++    device const bfloat* parts [[buffer(0)]], device const float* weights [[buffer(1)]],
++    device const bfloat* shared [[buffer(2)]], device const bfloat* shared_gate [[buffer(3)]],
++    device bfloat* y [[buffer(4)]], constant TfGroups& g [[buffer(5)]], uint2 pos [[thread_position_in_grid]]) {
++    const int d = int(pos.x), row = int(pos.y);
++    if (d >= g.hidden || row >= g.rows) return;
++    float acc = 0.0f;
++    for (int j = 0; j < g.topk; j++) {
++        const int pick = row * g.topk + j;
++        acc += weights[pick] * float(parts[ulong(pick) * g.hidden + d]);
++    }
++    const float x = float(shared_gate[row]), e = exp(-abs(x));
++    const float gate = tf_groups_bf((x < 0 ? e : 1.0f) / (1.0f + e));
++    const float kept = tf_groups_bf(gate * float(shared[ulong(row) * g.hidden + d]));
++    y[ulong(row) * g.hidden + d] = bfloat(tf_groups_bf(acc) + kept);
++}
+diff --git a/zig/kernels/metal/core/row_columns.metal b/zig/kernels/metal/core/row_columns.metal
+new file mode 100644
+index 00000000..df718a95
+--- /dev/null
++++ b/zig/kernels/metal/core/row_columns.metal
+@@ -0,0 +1,14 @@
++// out[row * width + i] = x[row * stride + first + i]: a column range of wide BF16 rows as rows of its own.
++#include <metal_stdlib>
++using namespace metal;
++
++struct TfRowColumns {
++    uint rows, stride, first, width;
++};
++
++[[kernel]] void tf_row_columns(
++    device const ushort* x [[buffer(0)]], device ushort* out [[buffer(1)]], constant TfRowColumns& p [[buffer(2)]],
++    uint2 pos [[thread_position_in_grid]]) {
++    if (pos.x >= p.width || pos.y >= p.rows) return;
++    out[ulong(pos.y) * p.width + pos.x] = x[ulong(pos.y) * p.stride + p.first + pos.x];
++}
+diff --git a/zig/src/families/flashnext/hybrid_sources.zig b/zig/src/families/flashnext/hybrid_sources.zig
+index 12f9f96f..5bcae8bb 100644
+--- a/zig/src/families/flashnext/hybrid_sources.zig
++++ b/zig/src/families/flashnext/hybrid_sources.zig
+@@ -27,10 +27,13 @@ pub const Gdn = struct {
+         text = try once(mem, text, "const device bfloat* NW [[buffer(6)]]", "const device float* NW [[buffer(6)]]");
+         text = try once(mem, text, "bfloat(y * fsig(z))", if (sigmoid) "bfloat(y * fsig(z))" else "bfloat(y * fsilu(z))");
+         text = try once(mem, text, "const bfloat act = bfloat(bsilu(conv));", "const bfloat act = bfloat(bsilu(CONV_ROUND ? float(bfloat(conv)) : conv));");
+-        text = try once(mem, text, "device float* SO [[buffer(11)]], constant uint& H0 [[buffer(12)]],", "device float* SO [[buffer(11)]], constant uint& H0 [[buffer(12)]], constant ulong& STATE_STRIDE [[buffer(14)]], constant uint& NORM_ROUND [[buffer(15)]], constant uint& CONV_ROUND [[buffer(16)]],");
++        text = try once(mem, text, "device float* SO [[buffer(11)]], constant uint& H0 [[buffer(12)]],", "device float* SO [[buffer(11)]], constant uint& H0 [[buffer(12)]], constant ulong& STATE_STRIDE [[buffer(14)]], constant uint& NORM_ROUND [[buffer(15)]], constant uint& CONV_ROUND [[buffer(16)]], constant uint& ENDS [[buffer(13)]],");
+         text = try once(mem, text, "const float y = float(bfloat(float(NW[d]) * float(bfloat(float(ys[r][d]) * red[r]))));", "const float weighted = float(NW[d]) * float(bfloat(float(ys[r][d]) * red[r]));\n    const float y = NORM_ROUND ? float(bfloat(weighted)) : weighted;");
+-        text = try once(mem, text, "CSO[(r * (TAPS - 1) + q) * C + c]", "CSO[size_t(r) * (STATE_STRIDE ? STATE_STRIDE / 2 : (TAPS - 1) * C) + q * C + c]");
+-        text = try once(mem, text, "SO4[((size_t(r) * NV + hv) * DV + sg * RPS + j) * DK / 4 + lane]", "SO4[size_t(r) * (STATE_STRIDE ? STATE_STRIDE / 16 : NV * DV * DK / 4) + ((size_t(hv) * DV + sg * RPS + j) * DK / 4 + lane)]");
++        text = try once(mem, text, "CSO[(r * (TAPS - 1) + q) * C + c]", "CSO[size_t(ENDS ? 0 : r) * (STATE_STRIDE ? STATE_STRIDE / 2 : (TAPS - 1) * C) + q * C + c]");
++        // ENDS: a prompt sub-call keeps its last row's convolution tail and recurrent state alone.
++        text = try once(mem, text, "if (j < 2 * DK ? writes_qk : true)", "if ((j < 2 * DK ? writes_qk : true) && (!ENDS || r == R - 1))");
++        text = try once(mem, text, "for (int j = 0; j < RPS; j++) SO4[((size_t(r)", "if (!ENDS || r == R - 1) for (int j = 0; j < RPS; j++) SO4[((size_t(r)");
++        text = try once(mem, text, "SO4[((size_t(r) * NV + hv) * DV + sg * RPS + j) * DK / 4 + lane]", "SO4[size_t(ENDS ? 0 : r) * (STATE_STRIDE ? STATE_STRIDE / 16 : NV * DV * DK / 4) + ((size_t(hv) * DV + sg * RPS + j) * DK / 4 + lane)]");
+         return std.mem.concat(a, u8, &.{ "#include <metal_stdlib>\nusing namespace metal;\n#define FZ_GDN_REPLAY 0\n#define FZ_GDN_TREE 0\n", math, "\n", text });
+     }
+     /// Native state and norm arithmetic retain 128-wide heads; head counts are runtime geometry.
+diff --git a/zig/src/families/qwen4/batch_state.zig b/zig/src/families/qwen4/batch_state.zig
+index f8afe5e4..95263f95 100644
+--- a/zig/src/families/qwen4/batch_state.zig
++++ b/zig/src/families/qwen4/batch_state.zig
+@@ -3,7 +3,8 @@ const std = @import("std");
+ pub fn Batch(comptime S: type) type {
+     return struct {
+         const Self = @This();
+-        pub const Segment = struct { state: *S, tokens: []const u32 };
++        /// `ends`: a prompt window, which keeps its end state alone and may be wider than a verify window.
++        pub const Segment = struct { state: *S, tokens: []const u32, ends: bool = false };
+         items: []const Segment,
+         pub fn segments(b: *const Self) []const Segment {
+             return b.items;
+@@ -12,18 +13,18 @@ pub fn Batch(comptime S: type) type {
+             if (b.items.len == 0) return error.Qwen4EmptyBatch;
+             var total: usize = 0;
+             for (b.items, 0..) |item, i| {
+-                if (item.tokens.len == 0 or item.tokens.len > 16) return error.Qwen4BatchWindow;
++                if (item.tokens.len == 0 or (!item.ends and item.tokens.len > 16)) return error.Qwen4BatchWindow;
+                 for (b.items[0..i]) |prior| if (prior.state == item.state) return error.Qwen4DuplicateStream;
+                 total = try std.math.add(usize, total, item.tokens.len);
+             }
+-            if (total > 128) return error.Qwen4BatchRows;
++            if (total > 128 and (b.items.len != 1 or !b.items[0].ends)) return error.Qwen4BatchRows;
+             return total;
+         }
+         pub fn begin(b: *Self) !void {
+             _ = try b.count();
+-            for (b.items) |item| try item.state.canBegin(item.tokens.len);
++            for (b.items) |item| try item.state.canBeginAs(item.tokens.len, item.ends);
+             errdefer b.poison();
+-            for (b.items) |item| try item.state.begin(item.tokens.len);
++            for (b.items) |item| try item.state.beginAs(item.tokens.len, item.ends);
+         }
+         pub fn layers(b: *const Self) usize {
+             return if (b.items.len == 0) 0 else b.items[0].state.layers();
+diff --git a/zig/src/families/qwen4/batch_state_test.zig b/zig/src/families/qwen4/batch_state_test.zig
+index 4d6575a6..92952e72 100644
+--- a/zig/src/families/qwen4/batch_state_test.zig
++++ b/zig/src/families/qwen4/batch_state_test.zig
+@@ -14,6 +14,12 @@ const S = struct {
+     pub fn canBegin(s: *const S, n: usize) !void {
+         if (s.phase != .ready or n > s.cap - s.pos) return error.Refused;
+     }
++    pub fn canBeginAs(s: *const S, n: usize, _: bool) !void {
++        return s.canBegin(n);
++    }
++    pub fn beginAs(s: *S, n: usize, _: bool) !void {
++        return s.begin(n);
++    }
+     pub fn begin(s: *S, n: usize) !void {
+         try s.canBegin(n);
+         writes += 1;
+diff --git a/zig/src/families/qwen4/cuda_gdn.zig b/zig/src/families/qwen4/cuda_gdn.zig
+index da46fa5f..d9a63540 100644
+--- a/zig/src/families/qwen4/cuda_gdn.zig
++++ b/zig/src/families/qwen4/cuda_gdn.zig
+@@ -3,7 +3,7 @@ const std = @import("std");
+ const wo = @import("core").weight_only;
+ pub const Gate = enum(c_int) { silu, sigmoid };
+ pub const Control = @import("gdn_control_source.zig").Control;
+-pub const Params = struct { rows: usize, keys: usize, values: usize, eps: f32, gate: Gate = .silu, weight_flags: u4 = 3, row_stride: usize = 0 };
++pub const Params = struct { rows: usize, keys: usize, values: usize, eps: f32, gate: Gate = .silu, weight_flags: u4 = 3, row_stride: usize = 0, ends: bool = false };
+ /// Widened storage retains checkpoint dtypes at the convolution and norm rounding nodes.
+ pub fn weightFlags(conv_bf16: bool, norm_bf16: bool) u4 {
+     return @as(u4, if (norm_bf16) 3 else 7) | @as(u4, if (conv_bf16) 8 else 0);
+@@ -32,6 +32,8 @@ pub fn sizes(p: Params) !Sizes {
+ }
+ pub fn extent(p: Params, bytes: usize) !usize {
+     if (p.rows == 0) return error.Qwen4GdnShape;
++    // A prompt sub-call writes its last row's state alone.
++    if (p.ends) return bytes;
+     return std.math.add(usize, try std.math.mul(usize, p.rows - 1, if (p.row_stride == 0) bytes else p.row_stride), bytes);
+ }
+ /// Save raw convolution inputs for every accepted prefix on the same inference queue.
+diff --git a/zig/src/families/qwen4/cuda_gpu.zig b/zig/src/families/qwen4/cuda_gpu.zig
+index efeff5f5..41e825d6 100644
+--- a/zig/src/families/qwen4/cuda_gpu.zig
++++ b/zig/src/families/qwen4/cuda_gpu.zig
+@@ -109,7 +109,7 @@ pub fn Gpu(comptime C: type) type {
+             try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding }, .{ try view(Pointwise.View, &x), try view(Pointwise.View, &branch), try view(Pointwise.View, &injection), try view(Pointwise.View, &y) });
+         }
+         /// Routed experts have no CUDA kernel in this family yet.
+-        pub fn routed(_: *Self, _: Model.Routed, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor) !void {
++        pub fn routed(_: *Self, _: Model.Routed, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: bool) !void {
+             return error.Qwen4RoutedLayer;
+         }
+         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
+diff --git a/zig/src/families/qwen4/device_weights.zig b/zig/src/families/qwen4/device_weights.zig
+index 40d316e4..2a0ffef1 100644
+--- a/zig/src/families/qwen4/device_weights.zig
++++ b/zig/src/families/qwen4/device_weights.zig
+@@ -203,6 +203,24 @@ pub fn Placed(comptime B: type) type {
+                 const t = try self.tensor(name, if (recipe.format == .fp8) "weight_scale" else "weight_scale_2");
+                 break :blk @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
+             } else 1;
++            if (affine_bits != null) {
++                // A row's groups in turn: each group's scale and bias read once, its codes by their own width.
++                const groups = width / recipe.group;
++                for (0..groups) |g| {
++                    const scale = scalar(s, id * groups + g);
++                    const bias = scalar(b.?, id * groups + g);
++                    const first = id * width + g * recipe.group;
++                    for (out[g * recipe.group ..][0..recipe.group], 0..) |*value, j| {
++                        const code: u8 = switch (bits) {
++                            8 => w.bytes[first + j],
++                            4 => (w.bytes[(first + j) / 2] >> @as(u3, @intCast(((first + j) % 2) * 4))) & 15,
++                            else => wo.code(w.bytes, first + j, bits),
++                        };
++                        value.* = quant.convert.bf16(@mulAdd(f32, @floatFromInt(code), scale, bias));
++                    }
++                }
++                return;
++            }
+             for (out, 0..) |*value, i| {
+                 const at = id * width + i;
+                 const decoded: f32 = switch (recipe.format) {
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index b8e82afd..cf5f8e2a 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -23,6 +23,8 @@ pub fn Engine(comptime G: type) type {
+         backend: *B,
+         o: admission.Options,
+         stage: Stage = .empty,
++        /// A reader of every row's logits sets this: a prompt window then heads all its rows, not its last alone.
++        every_head: bool = false,
+         config_text: []u8 = undefined,
+         c: cfg.Config = undefined,
+         reader: @import("reader.zig").Reader = undefined,
+@@ -115,7 +117,7 @@ pub fn Engine(comptime G: type) type {
+             // The last layer alone names the whole residual before the mixer: the stored draft head's input.
+             e.tap_residual = taps.len == 1 and taps[0] + 1 == e.c.layers;
+             if (!e.tap_residual) for (taps) |tap| if (tap + 1 >= e.c.layers) return error.Qwen4TapShape;
+-            for (e.slots) |*slot| slot.taps = try e.backend.allocate(e.o.window * e.tapRowBytes(taps.len));
++            for (e.slots) |*slot| slot.taps = try e.backend.allocate(e.o.promptRows() * e.tapRowBytes(taps.len));
+             e.taps = taps;
+         }
+         fn tapRowBytes(e: *const Self, taps: usize) usize {
+@@ -160,14 +162,14 @@ pub fn Engine(comptime G: type) type {
+             if (!e.healthy()) return error.Qwen4EngineFailed;
+             var batch: Batch = .{ .items = items };
+             const count = try batch.count();
+-            if (count > e.plan.rows) return error.Qwen4BatchRows;
++            if (count > @max(e.plan.rows, e.o.promptRows())) return error.Qwen4BatchRows;
+             var starts: [128]u64 = undefined;
+             if (items.len > starts.len) return error.Qwen4BatchRows;
+             var slot_index: usize = 0;
+             for (items, 0..) |item, i| {
+                 _ = try e.own(item.state);
+                 starts[i] = item.state.pos;
+-                try item.state.canBegin(item.tokens.len);
++                try item.state.canBeginAs(item.tokens.len, item.ends);
+                 for (item.tokens) |token| if (token >= e.c.vocab) return error.TokenOutOfRange;
+             }
+             const tokens = try e.a.alloc(u32, count);
+@@ -191,16 +193,18 @@ pub fn Engine(comptime G: type) type {
+             }
+             try e.scratch.rewind(0);
+             try batch.begin();
+-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .taps = if (e.tap_residual) &.{} else e.taps };
++            // A lone prompt window heads its last row alone: the next window or the first draw reads no other.
++            const lone = items.len == 1 and items[0].ends and !e.every_head;
++            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .taps = if (e.tap_residual) &.{} else e.taps, .heads = if (lone) .last else .all };
+             const logits = try graph.forward(&ops, geometry, &batch, tokens);
+             off = 0;
+             for (items) |item| {
+                 const slot = try e.own(item.state);
+                 const row = off + item.tokens.len - 1;
+-                try e.backend.copy(slot.last, 0, logits.buffer, logits.offset + row * e.c.vocab * 2, e.plan.last_logits);
++                try e.backend.copy(slot.last, 0, logits.buffer, logits.offset + (if (lone) 0 else row) * e.c.vocab * 2, e.plan.last_logits);
+                 if (if (e.tap_residual) ops.hidden else ops.tapped) |t| {
+                     const n = item.tokens.len;
+-                    if (n > e.o.window) return error.Qwen4TapShape;
++                    if (n > e.o.promptRows()) return error.Qwen4TapShape;
+                     try e.backend.copy(slot.taps.?, 0, t.buffer, t.offset + off * t.width * 2, n * t.width * 2);
+                     slot.tap_start = starts[slot_index];
+                     slot.tap_rows = n;
+diff --git a/zig/src/families/qwen4/gdn_control_source.zig b/zig/src/families/qwen4/gdn_control_source.zig
+index 5fda8b80..cf50dbb2 100644
+--- a/zig/src/families/qwen4/gdn_control_source.zig
++++ b/zig/src/families/qwen4/gdn_control_source.zig
+@@ -52,7 +52,7 @@ pub fn metal(a: std.mem.Allocator, text: []const u8, control: Control) ![]u8 {
+     }
+     var out = text;
+     const repeat = if (control == .repeat) "TF_REPEAT" else "0";
+-    const tail_marker = "CSO[size_t(r) * (STATE_STRIDE ? STATE_STRIDE / 2 : (TAPS - 1) * C) + q * C + c] = ";
++    const tail_marker = "CSO[size_t(ENDS ? 0 : r) * (STATE_STRIDE ? STATE_STRIDE / 2 : (TAPS - 1) * C) + q * C + c] = ";
+     const ts = std.mem.indexOf(u8, out, tail_marker) orelse return error.HybridGeometrySourceChanged;
+     const te = (std.mem.indexOfScalarPos(u8, out, ts, ';') orelse return error.HybridGeometrySourceChanged) + 1;
+     const tail_expr = out[ts + tail_marker.len .. te - 1];
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index ee823664..5bb6db79 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -28,6 +28,11 @@ pub fn Ops(comptime G: type) type {
+         fused: ?Tensor = null,
+         heads: enum { all, last, none } = .all,
+         boundary_layer: usize = 0,
++        /// A writeback waiting for the norm that next reads its streams: one kernel then does both.
++        pending: ?struct { h: Tensor, branch: Tensor, injection: Tensor } = null,
++        /// The next boundary's normed rows, left by a layer's last writeback before its scratch is reused.
++        carried: ?Tensor = null,
++        carry: ?[2]Tensor = null,
+         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
+             const sink = o.trace orelse return;
+             var buffer: [192]u8 = undefined;
+@@ -53,6 +58,7 @@ pub fn Ops(comptime G: type) type {
+             if (o.fused) |h| {
+                 if (h.rows != tokens.len or h.width != hidden * streams) return error.Qwen4HcGeometry;
+                 o.hidden = h;
++                try o.reserve(h.rows);
+                 o.layer_mark = o.scratch.used;
+                 return h;
+             }
+@@ -69,9 +75,16 @@ pub fn Ops(comptime G: type) type {
+             try o.note(null, "", "embed", h);
+             o.hidden = h;
+             if (o.taps.len > 0) o.tapped = try o.take(tokens.len, o.taps.len * hidden);
++            try o.reserve(tokens.len);
+             o.layer_mark = o.scratch.used;
+             return h;
+         }
++        /// Rows that outlive a layer's scratch: the sums and normed streams a fused writeback leaves the next layer.
++        fn reserve(o: *Self, rows: usize) !void {
++            if (!@hasDecl(G, "hcEnter")) return;
++            const c = o.model.c;
++            o.carry = .{ try o.scratch.take(rows, c.wide() / 256, .f32), try o.take(rows, c.wide()) };
++        }
+         fn hc(o: *Self, layer: usize, b: graph.Boundary) Model.Hc {
+             return switch (b) {
+                 .readout => o.model.readout,
+@@ -81,11 +94,19 @@ pub fn Ops(comptime G: type) type {
+         }
+         pub fn hcNorm(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, hidden: usize, eps: f32) !Tensor {
+             if (hidden != o.model.c.hidden or h.width != o.model.c.wide()) return error.Qwen4HcGeometry;
+-            const sums = try o.scratch.take(h.rows, h.width / 256, .f32);
+-            const out = try o.take(h.rows, h.width);
+-            try o.gpu.hcNorm(o.hc(layer, b).norm, h, sums, out, eps);
+             o.boundary = b;
+             o.boundary_layer = layer;
++            if (o.carried) |normed| {
++                o.carried = null;
++                return normed;
++            }
++            const sums = try o.scratch.take(h.rows, h.width / 256, .f32);
++            const out = try o.take(h.rows, h.width);
++            if (o.pending) |w| {
++                if (!@hasDecl(G, "hcEnter") or w.h.offset != h.offset or w.h.rows != h.rows) return error.Qwen4ResidualMoved;
++                o.pending = null;
++                try o.gpu.hcEnter(o.hc(layer, b).norm, h, w.branch, w.injection, sums, out, eps);
++            } else try o.gpu.hcNorm(o.hc(layer, b).norm, h, sums, out, eps);
+             o.trace_layer = if (b == .readout) null else layer;
+             o.trace_scope = hcScope(b);
+             try o.note(o.trace_layer, o.trace_scope, "sums", sums);
+@@ -130,6 +151,12 @@ pub fn Ops(comptime G: type) type {
+             return out;
+         }
+         pub fn writeback(o: *Self, h: Tensor, branch: Tensor, injection: Tensor) !Tensor {
++            // The next norm reads these streams first: it writes them back and norms them in one kernel.
++            if (@hasDecl(G, "hcEnter")) if (o.trace == null and o.carry != null and o.gpu.enters()) {
++                if (o.pending != null) return error.Qwen4ResidualMoved;
++                o.pending = .{ .h = h, .branch = branch, .injection = injection };
++                return h;
++            };
+             // The residual is the only live input after its boundary, so this is the declared exact in-place view.
+             try o.gpu.writeback(h, branch, injection, h);
+             try o.note(o.trace_layer, o.trace_scope, "residual", h);
+@@ -222,6 +249,17 @@ pub fn Ops(comptime G: type) type {
+             try o.note(layer, "self_attn", "output", y);
+             return y;
+         }
++        /// A one-layer head's history rows: their keys, values and index rows alone enter the stream's cache.
++        pub fn indexedKeys(o: *Self, layer: usize, state: anytype, x: Tensor) !void {
++            const w = switch (o.model.layers[layer].mixer) {
++                .indexed => |w| w,
++                else => return error.Qwen4LayerKind,
++            };
++            if (!@hasDecl(G, "indexedKeys")) return error.Qwen4NoDraftHead;
++            const input = try o.pack(x, &.{ w.q, w.k, w.v, w.index });
++            const out = try o.take(x.rows, o.model.c.heads * o.model.c.head_dim);
++            try o.gpu.indexedKeys(o.scratch, w, state, layer, input, out);
++        }
+         pub fn ple(o: *Self, layer: usize, state: anytype, tokens: []const u32, h: Tensor) !Tensor {
+             const w = o.model.layers[layer].ple orelse return error.Qwen4PleMissing;
+             const c = o.model.c;
+@@ -307,7 +345,19 @@ pub fn Ops(comptime G: type) type {
+             const weights = try o.scratch.take(x.rows, c.topk, .f32);
+             const act = try o.take(x.rows * c.topk, c.expert_width);
+             const y = try o.take(x.rows, c.hidden);
+-            try o.gpu.routed(r, x, logits, ids, weights, act, shared, shared_gate, y);
++            if (@hasDecl(G, "routedGroups") and o.gpu.groups(r)) {
++                // A prompt window: the picks sorted by expert, each expert's weights read once for all its rows.
++                const picks = x.rows * c.topk;
++                const scratch = [5]Tensor{
++                    try o.scratch.take(1, c.experts, .f32),
++                    try o.scratch.take(1, picks, .f32),
++                    try o.scratch.take(x.rows, c.hidden / 32, .f32),
++                    try o.scratch.take(picks, c.expert_width / 32, .f32),
++                    try o.take(picks, c.hidden),
++                };
++                try o.gpu.routed(r, x, logits, ids, weights, act, shared, shared_gate, y, true);
++                try o.gpu.routedGroups(r, x, ids, weights, act, shared, shared_gate, y, scratch);
++            } else try o.gpu.routed(r, x, logits, ids, weights, act, shared, shared_gate, y, false);
+             try o.note(layer, "mlp", "router", logits);
+             try o.note(layer, "mlp", "output", y);
+             return y;
+@@ -316,6 +366,19 @@ pub fn Ops(comptime G: type) type {
+         pub fn finishLayer(o: *Self, h: Tensor) !void {
+             const live = o.hidden orelse return error.Qwen4ResidualMissing;
+             if (h.offset != live.offset or h.width != live.width or h.rows != live.rows) return error.Qwen4ResidualMoved;
++            if (o.pending) |w| {
++                o.pending = null;
++                // The layer's last writeback: its branch leaves scratch here, so the next boundary's norm runs now,
++                // unless a lexical layer writes the streams first.
++                const next = o.boundary_layer + 1;
++                const lexical = next < o.model.layers.len and o.model.layers[next].ple != null;
++                if (@hasDecl(G, "hcEnter") and !lexical) {
++                    const norm = if (next < o.model.layers.len) o.model.layers[next].attention.norm else o.model.readout.norm;
++                    const kept = o.carry.?;
++                    try o.gpu.hcEnter(norm, h, w.branch, w.injection, kept[0], kept[1], o.model.c.eps);
++                    o.carried = kept[1];
++                } else try o.gpu.writeback(h, w.branch, w.injection, h);
++            }
+             try o.scratch.rewind(o.layer_mark);
+         }
+     };
+diff --git a/zig/src/families/qwen4/hc_layout.zig b/zig/src/families/qwen4/hc_layout.zig
+index 26c99ef3..dda775ef 100644
+--- a/zig/src/families/qwen4/hc_layout.zig
++++ b/zig/src/families/qwen4/hc_layout.zig
+@@ -12,7 +12,7 @@ pub const Geometry = struct {
+ pub const Call = struct { rows: usize, width: usize = 0, eps: f32 = 1e-6 };
+ pub fn sizes(g: Geometry, p: Call, op: Op) ![4]usize {
+     try g.validate();
+-    if (p.rows == 0 or p.rows > 128 or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4HcShape;
++    if (p.rows == 0 or p.rows > 2048 or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4HcShape;
+     const wide = try std.math.mul(usize, p.rows, try std.math.mul(usize, g.hidden, g.streams));
+     const x = try std.math.mul(usize, wide, 2);
+     const sums = try std.math.mul(usize, wide / 256, 4);
+diff --git a/zig/src/families/qwen4/head.zig b/zig/src/families/qwen4/head.zig
+index 5fe46d9f..46a7614e 100644
+--- a/zig/src/families/qwen4/head.zig
++++ b/zig/src/families/qwen4/head.zig
+@@ -99,6 +99,42 @@ pub fn Head(comptime E: type) type {
+             }
+             try e.scratch.rewind(0);
+             var ops: Ops = .{ .gpu = &e.gpu, .model = &h.model, .scratch = &e.scratch, .host = e.a, .problem = p, .heads = if (want) .last else .none };
++            ops.fused = try h.fuse(&ops, slot, hidden, tokens, p);
++            const graph_layers = [_]shared.Layer{.{ .kind = .indexed_attention, .ple = false, .feed_forward = .routed }};
++            const geometry: shared.Geometry = .{ .hidden = c.hidden, .streams = c.streams, .lowrank = c.lowrank, .vocab = c.vocab, .intermediate = 0, .eps = c.eps, .layers = &graph_layers };
++            var batch: Batch = .{ .items = &.{.{ .state = state, .tokens = tokens }} };
++            try batch.begin();
++            const out = try shared.forward(&ops, geometry, &batch, tokens);
++            const last = ops.hidden.?;
++            try e.backend.copy(h.carry[slot], 0, last.buffer, last.offset + (n - 1) * wide * 2, wide * 2);
++            if (want) try e.backend.copy(h.logits, 0, out.buffer, out.offset, c.vocab * 2);
++            try e.gpu.submit();
++            try state.keep(n);
++            e.backend.drain() catch |err| {
++                e.fail();
++                return err;
++            };
++            if (!want) return null;
++            if (comptime G.kind != .metal) return error.Qwen4NoDraftHead;
++            const row = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(h.logits.contents()[0 .. c.vocab * 2])));
++            var best: u32 = 0;
++            var top = -std.math.inf(f32);
++            for (row, 0..) |bits, id| {
++                const v: f32 = @bitCast(@as(u32, bits) << 16);
++                if (v > top) {
++                    top = v;
++                    best = @intCast(id);
++                }
++            }
++            return best;
++        }
++        /// The head's input rows: fc_embedding of each next token's normed embedding plus fc_hidden of each normed
++        /// residual stream.
++        fn fuse(h: *Self, ops: *Ops, slot: usize, hidden: ?[]const u8, tokens: []const u32, p: *cfg.Problem) !Ops.Tensor {
++            const e = h.e;
++            const c = &e.c;
++            const n = tokens.len;
++            const wide = c.wide();
+             const embedded = try e.scratch.take(n, c.hidden, .bf16);
+             {
+                 const staged = try e.a.alloc(u16, n * c.hidden);
+@@ -120,34 +156,48 @@ pub fn Head(comptime E: type) type {
+             const stream_part = try ops.project(h.mtp.fc_hidden, streams);
+             const fused = try e.scratch.take(n, wide, .bf16);
+             try e.gpu.fuse(token_part, stream_part, fused);
+-            ops.fused = fused;
+-            const graph_layers = [_]shared.Layer{.{ .kind = .indexed_attention, .ple = false, .feed_forward = .routed }};
+-            const geometry: shared.Geometry = .{ .hidden = c.hidden, .streams = c.streams, .lowrank = c.lowrank, .vocab = c.vocab, .intermediate = 0, .eps = c.eps, .layers = &graph_layers };
+-            var batch: Batch = .{ .items = &.{.{ .state = state, .tokens = tokens }} };
++            return fused;
++        }
++        /// History rows of a prompt window: a one-layer head reads only their keys, values and index rows, so they
++        /// enter the stream's cache on the prompt kernels and no attention, expert or head pass runs for them.
++        pub fn absorb(h: *Self, slot: usize, hidden: []const u8, tokens: []const u32, p: *cfg.Problem) !void {
++            const e = h.e;
++            const c = &e.c;
++            const n = tokens.len;
++            if (!e.healthy()) return error.Qwen4EngineFailed;
++            if (n == 0 or n > e.o.promptRows() or hidden.len != n * c.wide() * 2) return error.Qwen4DraftShape;
++            const state = &h.states[slot];
++            try state.canBeginAs(n, true);
++            e.gpu.begin() catch |err| {
++                e.fail();
++                return err;
++            };
++            errdefer {
++                e.fail();
++                state.poison();
++                e.gpu.discard();
++            }
++            if (comptime @hasField(G, "prompt")) e.gpu.prompt = true;
++            defer if (comptime @hasField(G, "prompt")) {
++                e.gpu.prompt = false;
++            };
++            try e.scratch.rewind(0);
++            var ops: Ops = .{ .gpu = &e.gpu, .model = &h.model, .scratch = &e.scratch, .host = e.a, .problem = p, .heads = .none };
++            const x = try h.fuse(&ops, slot, hidden, tokens, p);
++            var batch: Batch = .{ .items = &.{.{ .state = state, .tokens = tokens, .ends = true }} };
+             try batch.begin();
+-            const out = try shared.forward(&ops, geometry, &batch, tokens);
+-            const last = ops.hidden.?;
+-            try e.backend.copy(h.carry[slot], 0, last.buffer, last.offset + (n - 1) * wide * 2, wide * 2);
+-            if (want) try e.backend.copy(h.logits, 0, out.buffer, out.offset, c.vocab * 2);
++            try batch.admit(n);
++            const normed = try ops.hcNorm(0, .attention, x, c.hidden, c.eps);
++            const low = try ops.hcActivate(try ops.hcProject(0, .attention, .down, normed), c.streams);
++            const mixed = try ops.hcMix(try ops.hcProject(0, .attention, .up, low), normed, c.streams);
++            try ops.indexedKeys(0, state, mixed);
++            try batch.advanced(tokens);
+             try e.gpu.submit();
+             try state.keep(n);
+             e.backend.drain() catch |err| {
+                 e.fail();
+                 return err;
+             };
+-            if (!want) return null;
+-            if (comptime G.kind != .metal) return error.Qwen4NoDraftHead;
+-            const row = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(h.logits.contents()[0 .. c.vocab * 2])));
+-            var best: u32 = 0;
+-            var top = -std.math.inf(f32);
+-            for (row, 0..) |bits, id| {
+-                const v: f32 = @bitCast(@as(u32, bits) << 16);
+-                if (v > top) {
+-                    top = v;
+-                    best = @intCast(id);
+-                }
+-            }
+-            return best;
+         }
+         /// Drop the newest `count` rows: the chained drafts a new round replaces with verified rows.
+         pub fn rewind(h: *Self, slot: usize, count: usize) !void {
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index a5c65a99..67c65ac6 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -116,7 +116,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                 return error.Cancelled;
+             }
+             if (lane.filled == s.prompt_len) return true;
+-            var end = @min(s.prompt_len, lane.filled + l.e.o.window);
++            var end = @min(s.prompt_len, lane.filled + l.e.o.promptRows());
+             for (s.chunks) |cut| if (cut > lane.filled) {
+                 end = @min(end, cut);
+                 break;
+@@ -131,7 +131,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+             defer if (comptime @hasField(E.Gpu, "prompt")) {
+                 l.e.gpu.prompt = false;
+             };
+-            try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end] }}, E.NoDraw{}, &problem);
++            try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end], .ends = comptime @hasField(E.Gpu, "prompt") }}, E.NoDraw{}, &problem);
+             try l.e.keep(lane.slot.?, end - lane.filled);
+             l.e.backend.drain() catch |err| {
+                 l.e.fail();
+diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
+index ac706069..7a736071 100644
+--- a/zig/src/families/qwen4/metal_attention.zig
++++ b/zig/src/families/qwen4/metal_attention.zig
+@@ -25,6 +25,8 @@ pub fn Kernels(comptime metal: type) type {
+         geometry: qsa.Geometry,
+         pipes: [6]metal.Pipeline = undefined,
+         count: usize = 0,
++        columns: metal.Pipeline = undefined,
++        copies: bool = false,
+         pub fn load(a: std.mem.Allocator, device: metal.Device, g: qsa.Geometry) !Self {
+             const text = try source(a, g);
+             defer a.free(text);
+@@ -38,11 +40,16 @@ pub fn Kernels(comptime metal: type) type {
+                 const n: usize = if (i == 3) 1024 else if (i == 1) 128 else 256;
+                 if (out.pipes[i].maxThreads() < n or out.pipes[i].simdWidth() != 32) return error.Qwen4AttentionThreads;
+             }
++            const copy_lib = try metal.Library.fromSource(device, @embedFile("../../../kernels/metal/core/row_columns.metal"), metal.CompileOptions.mlx());
++            defer copy_lib.deinit();
++            out.columns = try metal.Pipeline.init(device, copy_lib, "tf_row_columns", false);
++            out.copies = true;
+             return out;
+         }
+         /// The owner drains its inference session before releasing pipelines referenced by earlier encoders.
+         pub fn deinit(k: *Self) void {
+             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
++            if (k.copies) k.columns.deinit();
+             k.* = undefined;
+         }
+         fn bind(e: metal.ComputeEncoder, views: []const View, indices: []const usize) void {
+@@ -52,6 +59,13 @@ pub fn Kernels(comptime metal: type) type {
+             e.setBytes(std.mem.sliceAsBytes(values), index);
+         }
+         pub fn encode(k: *const Self, session: anytype, p: qsa.Call, v: [18]View) !void {
++            return k.run(session, p, v, false);
++        }
++        /// The rows' normed keys, values and index rows enter the cache and its pooled blocks; no row attends.
++        pub fn encodeKeys(k: *const Self, session: anytype, p: qsa.Call, v: [18]View) !void {
++            return k.run(session, p, v, true);
++        }
++        fn run(k: *const Self, session: anytype, p: qsa.Call, v: [18]View, keys_only: bool) !void {
+             const g = k.geometry;
+             const z = try sizes(g, p);
+             const plan = try Plan.init(g, p);
+@@ -79,14 +93,21 @@ pub fn Kernels(comptime metal: type) type {
+             e.setBytes(std.mem.asBytes(&p.eps), 5);
+             e.dispatchGroups(metal.Size.of(1, g.heads + g.kv + g.index_heads, p.rows), metal.Size.of(256, 1, 1));
+             e.barrier();
+-            const kv_row = g.kv * 256 * 2;
+-            try session.copy(v[8].buffer, v[8].offset + p.start * kv_row, v[7].buffer, v[7].offset, p.rows * kv_row);
+-            for (0..p.rows) |r| {
+-                const pack_row = v[0].offset + r * g.projectionWidth() * 2;
+-                try session.copy(v[9].buffer, v[9].offset + (p.start + r) * kv_row, v[0].buffer, pack_row + (2 * g.heads + g.kv) * 256 * 2, kv_row);
+-                try session.copy(v[11].buffer, v[11].offset + (p.start + r) * g.index_dim * 2, v[0].buffer, pack_row + (2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim) * 2, g.index_dim * 2);
++            // The rows' normed keys, values and index rows enter the cache in the same encoder: no blit pass a row.
++            const kv = g.kv * 256;
++            const Columns = extern struct { rows: u32, stride: u32, first: u32, width: u32 };
++            e.setPipeline(k.columns);
++            for ([_]struct { from: View, to: View, at: usize, c: Columns }{
++                .{ .from = v[7], .to = v[8], .at = p.start * kv * 2, .c = .{ .rows = @intCast(p.rows), .stride = @intCast(kv), .first = 0, .width = @intCast(kv) } },
++                .{ .from = v[0], .to = v[9], .at = p.start * kv * 2, .c = .{ .rows = @intCast(p.rows), .stride = @intCast(g.projectionWidth()), .first = @intCast((2 * g.heads + g.kv) * 256), .width = @intCast(kv) } },
++                .{ .from = v[0], .to = v[11], .at = p.start * g.index_dim * 2, .c = .{ .rows = @intCast(p.rows), .stride = @intCast(g.projectionWidth()), .first = @intCast(2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim), .width = @intCast(g.index_dim) } },
++            }) |copy| {
++                e.setBuffer(copy.from.buffer, copy.from.offset, 0);
++                e.setBuffer(copy.to.buffer, copy.to.offset + copy.at, 1);
++                e.setBytes(std.mem.asBytes(&copy.c), 2);
++                e.dispatchThreads(metal.Size.of(copy.c.width, p.rows, 1), metal.Size.of(256, 1, 1));
+             }
+-            e = try session.encoder();
++            e.barrier();
+             if (plan.pool_count > 0) {
+                 e.setPipeline(k.pipes[1]);
+                 bind(e, &.{ v[11], v[4], v[5] }, &.{ 0, 2, 4 });
+@@ -97,6 +118,7 @@ pub fn Kernels(comptime metal: type) type {
+                 e.dispatchGroups(metal.Size.of(1, plan.pool_count, 1), metal.Size.of(128, 1, 1));
+                 e.barrier();
+             }
++            if (keys_only) return;
+             const shape = [_]i32{ @intCast(p.rows), @intCast(z.score_stride) };
+             e.setPipeline(k.pipes[2]);
+             bind(e, &.{ v[10], v[12], v[13] }, &.{ 0, 2, 5 });
+diff --git a/zig/src/families/qwen4/metal_chunks.zig b/zig/src/families/qwen4/metal_chunks.zig
+index 440a6f48..ec211045 100644
+--- a/zig/src/families/qwen4/metal_chunks.zig
++++ b/zig/src/families/qwen4/metal_chunks.zig
+@@ -85,7 +85,7 @@ pub fn Kernels(comptime metal: type) type {
+         /// `out[row * out_stride + out_offset + col]`.
+         pub fn encode(k: *const Self, e: metal.ComputeEncoder, stored: wo.Params, rows: usize, x: View, x_stride: usize, w: View, s: View, b: View, out: View, out_stride: usize, out_offset: usize) !void {
+             if (e.deviceId() != k.device.id) return error.Qwen4ChunksContext;
+-            if (!serves(stored) or rows == 0 or rows > 128) return error.Qwen4ChunksShape;
++            if (!serves(stored) or rows == 0 or rows > 2048) return error.Qwen4ChunksShape;
+             const n: usize = @intCast(stored.n);
+             const width: usize = @intCast(stored.k);
+             if (x_stride < width or out_offset > out_stride or n > out_stride - out_offset) return error.Qwen4ChunksShape;
+diff --git a/zig/src/families/qwen4/metal_gdn.zig b/zig/src/families/qwen4/metal_gdn.zig
+index 09da8ddc..d5733dc9 100644
+--- a/zig/src/families/qwen4/metal_gdn.zig
++++ b/zig/src/families/qwen4/metal_gdn.zig
+@@ -57,7 +57,7 @@ pub fn Kernels(comptime metal: type) type {
+             for (7..10) |i| for (0..i) |j| {
+                 const x = ranges[i];
+                 const y = ranges[j];
+-                if (i == 9 and j == 8 and p.row_stride != 0) {
++                if (i == 9 and j == 8 and p.row_stride != 0 and !p.ends) {
+                     // Conv and recurrent outputs share complete frames, but their actual per-row writes are disjoint.
+                     for (0..p.rows) |sr| for (0..p.rows) |cr| {
+                         const sa = x.address + sr * p.row_stride;
+@@ -84,6 +84,8 @@ pub fn Kernels(comptime metal: type) type {
+             encoder.setBytes(std.mem.asBytes(&norm_round), 15);
+             const conv_round: u32 = @intFromBool(p.weight_flags & 8 != 0);
+             encoder.setBytes(std.mem.asBytes(&conv_round), 16);
++            const ends: u32 = @intFromBool(p.ends);
++            encoder.setBytes(std.mem.asBytes(&ends), 13);
+             encoder.dispatchGroups(metal.Size.of(p.values, 1, 1), metal.Size.of(1024, 1, 1));
+             encoder.barrier();
+         }
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index 8a2c17cf..d5426cb9 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -15,6 +15,11 @@ pub fn Gpu(comptime M: type) type {
+     const Attention = @import("metal_attention.zig").Kernels(M);
+     const Ple = @import("metal_ple.zig").Kernels(M);
+     const Routed = @import("metal_routed.zig").Kernels(M);
++    const grouped_ = @import("metal_grouped.zig");
++    const Grouped = grouped_.Kernels(M);
++    const sum_rows = 2048;
++    // Rows one call of the shared activation, pointwise, attention and lexical kernels admits.
++    const cap = 128;
+     const chunks = @import("metal_chunks.zig");
+     const Chunks = chunks.Kernels(M);
+     const lanes_ = @import("metal_lanes.zig");
+@@ -36,9 +41,13 @@ pub fn Gpu(comptime M: type) type {
+         experts: ?Routed = null,
+         chunked: ?Chunks = null,
+         lanes: ?Lanes = null,
++        grouped: ?Grouped = null,
++        /// Group sums of one projection's input rows at a time; every use is ordered by its barriers.
++        sums: ?M.Buffer = null,
+         /// Set for a prompt pass: its windows take the lane kernels. Kept prompt states come from prompt passes only,
+         /// so a resumed prompt reads the same arithmetic as a fresh one.
+         prompt: bool = false,
++        enter: ?M.Pipeline = null,
+         mean: ?M.Pipeline = null,
+         rms: ?M.Pipeline = null,
+         fused: ?M.Pipeline = null,
+@@ -83,11 +92,23 @@ pub fn Gpu(comptime M: type) type {
+             if (c.experts > 0) out.experts = try Routed.load(a, b.device);
+             if (c.quant.mode == .mlx) out.chunked = try Chunks.load(a, b.device);
+             if (b.device.tensorUnits()) out.lanes = .{ .a = a, .device = b.device };
++            if (b.device.tensorUnits() and c.quant.mode == .mlx) {
++                out.grouped = try Grouped.load(a, b.device);
++                out.sums = try b.allocate(sum_rows * (c.wide() / 32) * 4);
++            }
+             {
+                 const lib = try M.Library.fromSource(b.device, @embedFile("../../../kernels/metal/core/stream_mean.metal"), M.CompileOptions.mlx());
+                 defer lib.deinit();
+                 out.mean = try M.Pipeline.init(b.device, lib, "tf_stream_mean", false);
+             }
++            if (c.hidden / 256 <= 16) {
++                const text = try std.mem.replaceOwned(u8, a, @embedFile("../../../kernels/metal/core/hc_enter.metal"), "// TF_WEIGHT_ONLY_HEADER", body);
++                defer a.free(text);
++                const lib = try M.Library.fromSource(b.device, text, M.CompileOptions.mlx());
++                defer lib.deinit();
++                out.enter = try M.Pipeline.init(b.device, lib, "tf_hc_enter", false);
++                if (out.enter.?.maxThreads() < 256 or out.enter.?.simdWidth() != 32) return error.Qwen4HcThreads;
++            }
+             if (c.mtp_layers > 0 and c.experts > 0) {
+                 const lib = try M.Library.fromSource(b.device, @embedFile("../../../kernels/metal/core/draft_fuse.metal"), M.CompileOptions.mlx());
+                 defer lib.deinit();
+@@ -98,9 +119,11 @@ pub fn Gpu(comptime M: type) type {
+             return out;
+         }
+         fn drop(g: *Self) void {
+-            inline for (.{ "chunked", "experts", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
++            inline for (.{ "grouped", "chunked", "experts", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+             if (g.rope) |b| g.backend.release(b);
++            if (g.sums) |b| g.backend.release(b);
+             if (g.mean) |p| p.deinit();
++            if (g.enter) |p| p.deinit();
+             if (g.lanes) |*l| l.deinit();
+             if (g.rms) |p| p.deinit();
+             if (g.fused) |p| p.deinit();
+@@ -148,11 +171,16 @@ pub fn Gpu(comptime M: type) type {
+         }
+         pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
+             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+-            if ((g.prompt and g.lanes != null and w.lane != null) or (g.chunked != null and chunks.serves(w.params))) return g.projectInto(w, x, y, 0);
+-            var p = w.params;
+-            p.rows = @intCast(x.rows);
+-            const at = w.offsets();
+-            try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), from(Projection.View, w.weight, at[0]), from(Projection.View, w.scales, at[1]), from(Projection.View, w.biases, at[2]), try view(Projection.View, y));
++            if (g.projectsInto(w)) return g.projectInto(w, x, y, 0);
++            // The weight-only kernel admits 128 rows a call.
++            var off: usize = 0;
++            while (off < x.rows) : (off += cap) {
++                const xs = try x.subRows(off, @min(cap, x.rows - off));
++                var p = w.params;
++                p.rows = @intCast(xs.rows);
++                const at = w.offsets();
++                try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, xs), from(Projection.View, w.weight, at[0]), from(Projection.View, w.scales, at[1]), from(Projection.View, w.biases, at[2]), try view(Projection.View, try y.subRows(off, xs.rows)));
++            }
+         }
+         /// y = RMS-normed x under the prepared scale `n`, over each whole row.
+         pub fn rowsRms(g: *Self, n: Model.Norm, x: Tensor, y: Tensor) !void {
+@@ -194,15 +222,26 @@ pub fn Gpu(comptime M: type) type {
+             e.dispatchThreads(M.Size.of(c.hidden, x.rows, 1), M.Size.of(256, 1, 1));
+             e.barrier();
+         }
++        /// True in a prompt window for a stored projection the tensor units' dense product takes.
++        fn units(g: *const Self, w: Model.Matrix) bool {
++            if (!g.prompt or g.grouped == null or !grouped_.whole(w.params)) return false;
++            if (@as(usize, @intCast(w.params.k)) > g.c.wide()) return false;
++            for (w.offsets()) |at| if (at % 4 != 0) return false;
++            return true;
++        }
+         /// True when `projectInto` can write this projection straight into a wider row.
+         pub fn projectsInto(g: *const Self, w: Model.Matrix) bool {
+-            return (g.prompt and g.lanes != null and w.lane != null) or (g.chunked != null and chunks.serves(w.params));
++            return (g.prompt and g.lanes != null and w.lane != null) or g.units(w) or (g.chunked != null and chunks.serves(w.params));
+         }
+         /// y[row, column ..][0..n] = W x[row]: a projection written inside a wider tensor's rows, with no copy.
+         pub fn projectInto(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor, column: usize) !void {
+             if (y.rows != x.rows or x.kind != .bf16 or y.kind != .bf16) return error.Qwen4ProjectionShape;
+             if (g.prompt) if (w.lane) |ref| if (g.lanes) |*l|
+                 return l.encode(try g.encoder(), w.params, .{ .w = ref.w, .sb = ref.sb }, x.rows, .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = y.buffer, .offset = y.offset }, y.width, column);
++            if (g.units(w)) {
++                if (x.rows > sum_rows) return error.Qwen4ProjectionShape;
++                return g.grouped.?.project(try g.encoder(), stack(w), x.rows, spot(x), x.width, .{ .buffer = g.sums.? }, .{ .buffer = y.buffer, .offset = y.offset + column * 2 }, y.width);
++            }
+             const at = w.offsets();
+             try g.chunked.?.encode(try g.encoder(), w.params, x.rows, try view(Chunks.View, x), x.width, from(Chunks.View, w.weight, at[0]), from(Chunks.View, w.scales, at[1]), from(Chunks.View, w.biases, at[2]), try view(Chunks.View, y), y.width, column);
+         }
+@@ -215,7 +254,44 @@ pub fn Gpu(comptime M: type) type {
+             const at = w.offsets();
+             return .{ .views = .{ from(Routed.View, w.weight, at[0]), from(Routed.View, w.scales, at[1]), from(Routed.View, w.biases, at[2]) }, .params = w.params };
+         }
+-        pub fn routed(g: *Self, r: Model.Routed, x: Tensor, logits: Tensor, ids: Tensor, weights: Tensor, act: Tensor, shared: Tensor, shared_gate: Tensor, y: Tensor) !void {
++        /// True in a prompt window whose stacked experts the tensor-unit gathers take as stored.
++        pub fn groups(g: *const Self, r: Model.Routed) bool {
++            return g.prompt and g.grouped != null and r.gate.first == 0 and r.up.first == 0 and r.down.first == 0 and grouped_.serves(r.gate.params, r.up.params, r.down.params);
++        }
++        fn stack(w: Model.Matrix) Grouped.Stored {
++            const at = w.offsets();
++            return .{ .views = .{ .{ .buffer = w.weight, .offset = at[0] }, .{ .buffer = w.scales, .offset = at[1] }, .{ .buffer = w.biases, .offset = at[2] } }, .params = w.params };
++        }
++        fn spot(t: Tensor) Grouped.View {
++            return .{ .buffer = t.buffer, .offset = t.offset };
++        }
++        /// The picked experts of a prompt window by expert; `s`: offsets, order, x_sums, act_sums and parts.
++        pub fn routedGroups(g: *Self, r: Model.Routed, x: Tensor, ids: Tensor, weights: Tensor, act: Tensor, shared: Tensor, shared_gate: Tensor, y: Tensor, s: [5]Tensor) !void {
++            const c = g.c;
++                        try g.grouped.?.encode(try g.encoder(), .{
++                .rows = x.rows,
++                .experts = c.experts,
++                .topk = c.topk,
++                .width = c.expert_width,
++                .hidden = c.hidden,
++                .x = spot(x),
++                .ids = spot(ids),
++                .weights = spot(weights),
++                .shared = spot(shared),
++                .shared_gate = spot(shared_gate),
++                .y = spot(y),
++                .gate = stack(r.gate),
++                .up = stack(r.up),
++                .down = stack(r.down),
++                .offsets = spot(s[0]),
++                .order = spot(s[1]),
++                .x_sums = spot(s[2]),
++                .act = spot(act),
++                .act_sums = spot(s[3]),
++                .parts = spot(s[4]),
++            });
++        }
++        pub fn routed(g: *Self, r: Model.Routed, x: Tensor, logits: Tensor, ids: Tensor, weights: Tensor, act: Tensor, shared: Tensor, shared_gate: Tensor, y: Tensor, picks_only: bool) !void {
+             const c = g.c;
+             try g.experts.?.encode(try g.encoder(), .{
+                 .p = .{ .rows = @intCast(x.rows), .experts = @intCast(c.experts), .topk = @intCast(c.topk), .width = @intCast(c.expert_width), .hidden = @intCast(c.hidden) },
+@@ -231,6 +307,7 @@ pub fn Gpu(comptime M: type) type {
+                 .gate = stored(r.gate),
+                 .up = stored(r.up),
+                 .down = stored(r.down),
++                .picks_only = picks_only,
+             });
+         }
+         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
+@@ -239,15 +316,44 @@ pub fn Gpu(comptime M: type) type {
+             try g.hc.?.encode(try g.encoder(), .sum, p, &.{ try view(Hc.View, x), try view(Hc.View, sums) });
+             try g.hc.?.encode(try g.encoder(), .norm, p, &.{ try view(Hc.View, x), try view(Hc.View, sums), raw(Hc.View, n.buffer), try view(Hc.View, y) });
+         }
++        /// True when one kernel can write a branch back and norm the streams it leaves.
++        pub fn enters(g: *const Self) bool {
++            return g.enter != null and g.trace == null;
++        }
++        /// h += branch under `injection`, in place; sums and y as hcNorm leaves them for the new h.
++        pub fn hcEnter(g: *Self, n: Model.Norm, h: Tensor, branch: Tensor, injection: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
++            const c = g.c;
++            if (!n.prepared) return error.Qwen4NormNotPrepared;
++            if (h.width != c.wide() or branch.width != c.hidden or injection.width != c.streams or y.width != c.wide() or branch.rows != h.rows or injection.rows != h.rows or y.rows != h.rows) return error.Qwen4HcGeometry;
++            if (sums.rows != h.rows or sums.width < c.wide() / 256 or sums.kind != .f32 or n.buffer.length() < c.wide() * 4) return error.Qwen4HcGeometry;
++            const p = extern struct { rows: c_int, hidden: c_int, streams: c_int, round_product: c_int, eps: f32, reserved: [3]c_int = @splat(0) }{ .rows = @intCast(h.rows), .hidden = @intCast(c.hidden), .streams = @intCast(c.streams), .round_product = @intFromEnum(g.rounding), .eps = eps };
++            const e = try g.encoder();
++            e.setPipeline(g.enter.?);
++            for ([_]Tensor{ h, branch, injection }, 0..) |t, i| e.setBuffer(t.buffer, t.offset, i);
++            e.setBuffer(n.buffer, 0, 3);
++            e.setBuffer(sums.buffer, sums.offset, 4);
++            e.setBuffer(y.buffer, y.offset, 5);
++            e.setBytes(std.mem.asBytes(&p), 6);
++            e.dispatchGroups(M.Size.of(c.streams, h.rows, 1), M.Size.of(256, 1, 1));
++            e.barrier();
++        }
+         pub fn hcActivation(g: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
+-            try g.activation.?.encode(try g.encoder(), .{ .rows = @intCast(x.rows), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, x), try view(Activation.View, y));
++            var off: usize = 0;
++            while (off < x.rows) : (off += cap) {
++                const xs = try x.subRows(off, @min(cap, x.rows - off));
++                try g.activation.?.encode(try g.encoder(), .{ .rows = @intCast(xs.rows), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, xs), try view(Activation.View, try y.subRows(off, xs.rows)));
++            }
+         }
+         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, _: Tensor) !void {
+             try g.hc.?.encode(try g.encoder(), .mix, .{ .rows = x.rows }, &.{ try view(Hc.View, up), try view(Hc.View, x), try view(Hc.View, y) });
+         }
+         pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
+-            const p: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding };
+-            try g.pointwise.?.encode(try g.encoder(), p, .{ try view(Pointwise.View, x), try view(Pointwise.View, branch), try view(Pointwise.View, injection), try view(Pointwise.View, y) });
++            var off: usize = 0;
++            while (off < x.rows) : (off += cap) {
++                const n = @min(cap, x.rows - off);
++                const p: core.hc_pointwise.Params = .{ .rows = @intCast(n), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding };
++                try g.pointwise.?.encode(try g.encoder(), p, .{ try view(Pointwise.View, try x.subRows(off, n)), try view(Pointwise.View, try branch.subRows(off, n)), try view(Pointwise.View, try injection.subRows(off, n)), try view(Pointwise.View, try y.subRows(off, n)) });
++            }
+         }
+         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
+             try g.hc.?.encode(try g.encoder(), .act, .{ .rows = gate.rows, .width = gate.width }, &.{ try view(Hc.View, gate), try view(Hc.View, up), try view(Hc.View, y) });
+@@ -262,6 +368,21 @@ pub fn Gpu(comptime M: type) type {
+         }
+         pub fn delta(g: *Self, w: Model.Linear, state: anytype, layer: usize, x: Tensor, y: Tensor, _: Tensor) !void {
+             const l = state.layout.layers[layer];
++            if (state.ends) {
++                // A prompt window: 16-row sub-calls chain through two frames and keep no row states.
++                const count = (x.rows + 15) / 16;
++                for (0..count) |i| {
++                    const n = @min(16, x.rows - i * 16);
++                    const q: @import("cuda_gdn.zig").Params = .{ .rows = n, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .ends = true, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
++                    try g.gdn.?.encode(try g.encoder(), q, .{
++                        try view(Gdn.View, try x.subRows(i * 16, n)), stateView(Gdn.View, try state.chainIn(l.conv, i, count)),  stateView(Gdn.View, try state.chainIn(l.recurrent, i, count)),
++                        raw(Gdn.View, w.conv),                        raw(Gdn.View, w.alog),                                     raw(Gdn.View, w.dt),
++                        raw(Gdn.View, w.norm.buffer),                 try view(Gdn.View, try y.subRows(i * 16, n)),              stateView(Gdn.View, try state.chainOut(l.conv, i, count)),
++                        stateView(Gdn.View, try state.chainOut(l.recurrent, i, count)),
++                    });
++                }
++                return;
++            }
+             const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
+             try g.gdn.?.encode(try g.encoder(), p, .{
+                 try view(Gdn.View, x),                               stateView(Gdn.View, try state.current(l.conv)), stateView(Gdn.View, try state.current(l.recurrent)),
+@@ -277,61 +398,90 @@ pub fn Gpu(comptime M: type) type {
+             };
+         }
+         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
+-            const k = &g.attention.?;
+-            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps };
+-            const z = try @import("metal_attention.zig").sizes(k.geometry, p);
+-            const l = state.layout.layers[layer];
+-            var v: [18]Attention.View = undefined;
+-            v[0] = try view(Attention.View, x);
+-            v[1] = raw(Attention.View, w.qn.buffer);
+-            v[2] = raw(Attention.View, w.kn.buffer);
+-            v[3] = raw(Attention.View, w.iqn.buffer);
+-            v[4] = raw(Attention.View, w.ikn.buffer);
+-            v[5] = raw(Attention.View, g.rope.?);
+-            v[8] = stateView(Attention.View, try state.kv(l.key));
+-            v[9] = stateView(Attention.View, try state.kv(l.value));
+-            v[11] = stateView(Attention.View, try state.kv(l.index));
+-            v[12] = stateView(Attention.View, try state.kv(l.pooled));
+-            const mark = scratch.used;
+-            defer scratch.rewind(mark) catch unreachable;
+-            for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| {
+-                const buffer = try scratch.take(1, (z.bytes[i] + 3) / 4, .f32);
+-                v[i] = try view(Attention.View, buffer);
+-            }
+-            try k.encode(g.backend.commands.?, p, v);
+-            if (g.trace != null) {
+-                try g.note(layer, "self_attn", "query", v[6], x.rows, g.c.heads * 256, .bf16, 0);
+-                try g.note(layer, "self_attn", "key", v[7], x.rows, g.c.kv_heads * 256, .bf16, 0);
+-                try g.note(layer, "self_attn", "index_query", v[10], x.rows, g.c.index_heads * g.c.index_dim, .bf16, 0);
+-                const plan = try @import("attention_plan.zig").Plan.init(k.geometry, p);
+-                for (0..plan.pool_count) |i| {
+-                    var pooled = v[12];
+-                    pooled.offset += (plan.first_pool + i) * g.c.index_dim * 2;
+-                    try g.note(layer, "self_attn", "pooled", pooled, 1, g.c.index_dim, .bf16, (plan.first_pool + i + 1) * g.c.index_ratio - 1);
++            return g.indexedRows(scratch, w, state, layer, x, y, false);
++        }
++        /// The rows' keys, values and index rows join the stream's history; nothing attends.
++        pub fn indexedKeys(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
++            return g.indexedRows(scratch, w, state, layer, x, y, true);
++        }
++        fn indexedRows(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, all: Tensor, out: Tensor, keys_only: bool) !void {
++            var off: usize = 0;
++            while (off < all.rows) : (off += cap) {
++                const x = try all.subRows(off, @min(cap, all.rows - off));
++                const y = try out.subRows(off, x.rows);
++                const k = &g.attention.?;
++                const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos + off, .capacity = state.layout.capacity, .eps = g.c.eps };
++                const z = try @import("metal_attention.zig").sizes(k.geometry, p);
++                const l = state.layout.layers[layer];
++                var v: [18]Attention.View = undefined;
++                v[0] = try view(Attention.View, x);
++                v[1] = raw(Attention.View, w.qn.buffer);
++                v[2] = raw(Attention.View, w.kn.buffer);
++                v[3] = raw(Attention.View, w.iqn.buffer);
++                v[4] = raw(Attention.View, w.ikn.buffer);
++                v[5] = raw(Attention.View, g.rope.?);
++                v[8] = stateView(Attention.View, try state.kv(l.key));
++                v[9] = stateView(Attention.View, try state.kv(l.value));
++                v[11] = stateView(Attention.View, try state.kv(l.index));
++                v[12] = stateView(Attention.View, try state.kv(l.pooled));
++                const mark = scratch.used;
++                defer scratch.rewind(mark) catch unreachable;
++                for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| {
++                    const buffer = try scratch.take(1, (z.bytes[i] + 3) / 4, .f32);
++                    v[i] = try view(Attention.View, buffer);
++                }
++                if (keys_only) {
++                    try k.encodeKeys(g.backend.commands.?, p, v);
++                    continue;
+                 }
+-                for (0..x.rows) |r| if (plan.complete[r] > 0) {
+-                    var scores = v[13];
+-                    scores.offset += r * z.score_stride * 4;
+-                    try g.note(layer, "self_attn", "scores", scores, 1, @intCast(plan.complete[r]), .f32, r);
+-                };
+-                try g.note(layer, "self_attn", "parts_output", v[15], x.rows, g.c.heads * @import("metal_attention_source.zig").parts * 256, .f32, 0);
+-                try g.note(layer, "self_attn", "parts_stats", v[16], x.rows, g.c.heads * @import("metal_attention_source.zig").parts * 2, .f32, 0);
+-                try g.note(layer, "self_attn", "attention", v[17], x.rows, y.width, .bf16, 0);
+-                // No selection writes or IDS reads occur in this two-row dense range.
+-                var sparse: usize = 0;
+-                for (plan.sparse[0..p.rows]) |flag| sparse += @intFromBool(flag != 0);
+-                std.debug.print("QWEN4_SELECTION start={d} dense_rows={d} sparse_rows={d}\n", .{ p.start, p.rows - sparse, sparse });
++                try k.encode(g.backend.commands.?, p, v);
++                if (g.trace != null) {
++                    try g.note(layer, "self_attn", "query", v[6], x.rows, g.c.heads * 256, .bf16, 0);
++                    try g.note(layer, "self_attn", "key", v[7], x.rows, g.c.kv_heads * 256, .bf16, 0);
++                    try g.note(layer, "self_attn", "index_query", v[10], x.rows, g.c.index_heads * g.c.index_dim, .bf16, 0);
++                    const plan = try @import("attention_plan.zig").Plan.init(k.geometry, p);
++                    for (0..plan.pool_count) |i| {
++                        var pooled = v[12];
++                        pooled.offset += (plan.first_pool + i) * g.c.index_dim * 2;
++                        try g.note(layer, "self_attn", "pooled", pooled, 1, g.c.index_dim, .bf16, (plan.first_pool + i + 1) * g.c.index_ratio - 1);
++                    }
++                    for (0..x.rows) |r| if (plan.complete[r] > 0) {
++                        var scores = v[13];
++                        scores.offset += r * z.score_stride * 4;
++                        try g.note(layer, "self_attn", "scores", scores, 1, @intCast(plan.complete[r]), .f32, r);
++                    };
++                    try g.note(layer, "self_attn", "parts_output", v[15], x.rows, g.c.heads * @import("metal_attention_source.zig").parts * 256, .f32, 0);
++                    try g.note(layer, "self_attn", "parts_stats", v[16], x.rows, g.c.heads * @import("metal_attention_source.zig").parts * 2, .f32, 0);
++                    try g.note(layer, "self_attn", "attention", v[17], x.rows, y.width, .bf16, 0);
++                    // No selection writes or IDS reads occur in this two-row dense range.
++                    var sparse: usize = 0;
++                    for (plan.sparse[0..p.rows]) |flag| sparse += @intFromBool(flag != 0);
++                    std.debug.print("QWEN4_SELECTION start={d} dense_rows={d} sparse_rows={d}\n", .{ p.start, p.rows - sparse, sparse });
++                }
++                const pt: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 };
++                try g.pointwise.?.encode(try g.encoder(), pt, .{ .{ .buffer = v[17].buffer, .offset = v[17].offset, .len = v[17].len }, try view(Pointwise.View, x), raw(Pointwise.View, w.qn.buffer), try view(Pointwise.View, y) });
+             }
+-            const pt: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 };
+-            try g.pointwise.?.encode(try g.encoder(), pt, .{ .{ .buffer = v[17].buffer, .offset = v[17].offset, .len = v[17].len }, try view(Pointwise.View, x), raw(Pointwise.View, w.qn.buffer), try view(Pointwise.View, y) });
+         }
+         pub fn ple(g: *Self, _: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
+             const l = state.layout.layers[layer];
+-            try g.lexical.?.encode(g.backend.commands.?, h.rows, .{
+-                try view(Ple.View, projections),               try view(Ple.View, h),      raw(Ple.View, w.key_norm.buffer), raw(Ple.View, w.query_norm.buffer), raw(Ple.View, w.conv_norm.buffer),
+-                try view(Ple.View, gated),                     try view(Ple.View, normed), try view(Ple.View, cin),          raw(Ple.View, w.conv),              stateView(Ple.View, try state.current(l.ple)),
+-                stateView(Ple.View, try state.rowSpan(l.ple)),
+-            }, state.layout.state_bytes);
++            const count = (h.rows + cap - 1) / cap;
++            if (count > 1 and !state.ends) return error.Qwen4PleGeometry;
++            for (0..count) |i| {
++                const n = @min(cap, h.rows - i * cap);
++                try g.lexical.?.encode(g.backend.commands.?, n, .{
++                    try view(Ple.View, try projections.subRows(i * cap, n)),
++                    try view(Ple.View, try h.subRows(i * cap, n)),
++                    raw(Ple.View, w.key_norm.buffer),
++                    raw(Ple.View, w.query_norm.buffer),
++                    raw(Ple.View, w.conv_norm.buffer),
++                    try view(Ple.View, try gated.subRows(i * cap, n)),
++                    try view(Ple.View, try normed.subRows(i * cap, n)),
++                    try view(Ple.View, cin),
++                    raw(Ple.View, w.conv),
++                    stateView(Ple.View, if (state.ends) try state.chainIn(l.ple, i, count) else try state.current(l.ple)),
++                    stateView(Ple.View, if (state.ends) try state.chainOut(l.ple, i, count) else try state.rowSpan(l.ple)),
++                }, if (state.ends) null else state.layout.state_bytes);
++            }
+         }
+     };
+ }
+diff --git a/zig/src/families/qwen4/metal_grouped.zig b/zig/src/families/qwen4/metal_grouped.zig
+new file mode 100644
+index 00000000..29287df8
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_grouped.zig
+@@ -0,0 +1,157 @@
++//! A prompt window on the tensor units' affine products: routed experts by expert (picks sorted once, each expert's
++//! weights read once) and the whole projections the lane kernels leave, all on the weights as stored.
++const std = @import("std");
++const wo = @import("core").weight_only;
++const mm = @import("core").lane_projection.affine_mm;
++pub const names = [_][:0]const u8{ "tf_groups_offsets", "tf_groups_order", "tf_groups_sum" };
++pub const Args = extern struct { rows: c_int, experts: c_int, topk: c_int, hidden: c_int };
++fn bitsOf(p: wo.Params) ?u8 {
++    return switch (p.format) {
++        .mlx4 => 4,
++        .mlx6 => 6,
++        .mlx8 => 8,
++        else => null,
++    };
++}
++/// True for a stored projection the dense product takes: MLX codes, BF16 scales, whole 64-wide tiles.
++pub fn whole(p: wo.Params) bool {
++    return bitsOf(p) != null and p.scale_kind == .bf16 and p.global_scale == 1 and @mod(p.n, 64) == 0 and @mod(p.k, 64) == 0;
++}
++/// True for stacked experts the gathers take as stored: MLX codes with BF16 scales, gate and up of one recipe.
++pub fn serves(gate: wo.Params, up: wo.Params, down: wo.Params) bool {
++    return whole(gate) and whole(up) and whole(down) and gate.format == up.format and gate.group == up.group;
++}
++pub fn Kernels(comptime metal: type) type {
++    return struct {
++        const Self = @This();
++        pub const View = struct { buffer: metal.Buffer, offset: usize = 0 };
++        /// A stored stack [experts, n, k]: weight, scales and biases at their first rows.
++        pub const Stored = struct { views: [3]View, params: wo.Params };
++        pub const Call = struct {
++            rows: usize,
++            experts: usize,
++            topk: usize,
++            width: usize,
++            hidden: usize,
++            /// x [rows, hidden] BF16; ids (u32) and weights (f32) [rows, topk] as the pick kernel left them.
++            x: View,
++            ids: View,
++            weights: View,
++            shared: View,
++            shared_gate: View,
++            y: View,
++            gate: Stored,
++            up: Stored,
++            down: Stored,
++            /// Scratch: offsets i32 [experts], order i32 [rows * topk], x_sums f32 [rows, hidden / group],
++            /// act BF16 [rows * topk, width], act_sums f32 [rows * topk, width / group], parts BF16 [rows * topk, hidden].
++            offsets: View,
++            order: View,
++            x_sums: View,
++            act: View,
++            act_sums: View,
++            parts: View,
++        };
++        const Key = struct { bits: u8, group: u16 };
++        a: std.mem.Allocator,
++        device: metal.Device,
++        glue: [names.len]metal.Pipeline,
++        sets: std.AutoHashMapUnmanaged(Key, mm.Pipes) = .empty,
++        /// A recipe's pipelines, compiled at its first use.
++        fn set(k: *Self, p: wo.Params) !mm.Pipes {
++            const key: Key = .{ .bits = bitsOf(p).?, .group = @intCast(p.group) };
++            if (k.sets.get(key)) |found| return found;
++            // The epilogue rounds gate and up to BF16 and silu once, as the decode kernels do; its clip stays unused.
++            const text = try mm.source(k.device, k.a, .{ .bits = key.bits, .group = key.group, .glu = .clipped_silu });
++            defer k.a.free(text);
++            const lib = try metal.Library.fromSource(k.device, text, metal.CompileOptions.mlx());
++            defer lib.deinit();
++            var out: mm.Pipes = undefined;
++            var made: usize = 0;
++            errdefer for (out[0..made]) |pipe| pipe.deinit();
++            for (mm.names) |name| {
++                out[made] = try metal.Pipeline.init(k.device, lib, name, false);
++                made += 1;
++            }
++            try k.sets.put(k.a, key, out);
++            return out;
++        }
++        pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
++            const lib = try metal.Library.fromSource(device, @embedFile("../../../kernels/metal/core/routed_groups.metal"), metal.CompileOptions.mlx());
++            defer lib.deinit();
++            var glue: [names.len]metal.Pipeline = undefined;
++            var made: usize = 0;
++            errdefer for (glue[0..made]) |p| p.deinit();
++            for (names) |name| {
++                glue[made] = try metal.Pipeline.init(device, lib, name, false);
++                made += 1;
++            }
++            return .{ .a = a, .device = device, .glue = glue };
++        }
++        /// The owner drains its queue before releasing pipelines referenced by earlier encoders.
++        pub fn deinit(k: *Self) void {
++            var it = k.sets.valueIterator();
++            while (it.next()) |pipes| for (pipes.*) |p| p.deinit();
++            k.sets.deinit(k.a);
++            for (k.glue) |p| p.deinit();
++            k.* = undefined;
++        }
++        const Ref = struct { buf: metal.Buffer, off: usize };
++        const Matrix = struct { w: Ref, s: Ref, b: Ref, n: u32, k: u32 };
++        fn ref(v: View) Ref {
++            return .{ .buf = v.buffer, .off = v.offset };
++        }
++        /// One expert's [n, k] of a stack, as the gathers index it by expert.
++        fn matrix(s: Stored, n: usize) Matrix {
++            return .{ .w = ref(s.views[0]), .s = ref(s.views[1]), .b = ref(s.views[2]), .n = @intCast(n), .k = @intCast(s.params.k) };
++        }
++        /// y[row * y_stride ..][0..n] = W x[row] for rows `x_stride` apart; `sums`: f32 [rows, k / group] scratch.
++        pub fn project(k: *Self, e: metal.ComputeEncoder, w: Stored, rows: usize, x: View, x_stride: usize, sums: View, y: View, y_stride: usize) !void {
++            if (e.deviceId() != k.device.id) return error.Qwen4RoutedContext;
++            if (!whole(w.params) or rows == 0) return error.Qwen4RoutedShape;
++            for (w.views) |v| if (v.offset % 4 != 0) return error.Qwen4RoutedBuffer;
++            const pipes = try k.set(w.params);
++            mm.rowSumsAt(e, pipes, @intCast(w.params.group), ref(x), ref(sums), @intCast(rows), @intCast(w.params.k), @intCast(x_stride));
++            e.barrier();
++            mm.denseBatchBm(e, pipes, ref(x), ref(sums), matrix(w, @intCast(w.params.n)), ref(y), @intCast(rows), 1, .{ .x_row = @intCast(x_stride), .y_row = @intCast(y_stride) }, 64);
++            e.barrier();
++        }
++        pub fn encode(k: *Self, e: metal.ComputeEncoder, c: Call) !void {
++            if (e.deviceId() != k.device.id) return error.Qwen4RoutedContext;
++            if (!serves(c.gate.params, c.up.params, c.down.params)) return error.Qwen4RoutedShape;
++            const ups = try k.set(c.gate.params);
++            const downs = try k.set(c.down.params);
++            const picks = c.rows * c.topk;
++            if (c.rows == 0 or picks > std.math.maxInt(i32) or c.experts == 0 or c.topk == 0) return error.Qwen4RoutedShape;
++            if (c.gate.params.n != c.experts * c.width or c.gate.params.k != c.hidden or c.up.params.n != c.gate.params.n or c.up.params.k != c.hidden or c.down.params.n != c.experts * c.hidden or c.down.params.k != c.width) return error.Qwen4RoutedShape;
++            for (c.gate.views ++ c.up.views ++ c.down.views) |v| if (v.offset % 4 != 0) return error.Qwen4RoutedBuffer;
++            const args: Args = .{ .rows = @intCast(c.rows), .experts = @intCast(c.experts), .topk = @intCast(c.topk), .hidden = @intCast(c.hidden) };
++            e.setPipeline(k.glue[0]);
++            e.setBuffer(c.ids.buffer, c.ids.offset, 0);
++            e.setBuffer(c.offsets.buffer, c.offsets.offset, 1);
++            e.setBytes(std.mem.asBytes(&args), 2);
++            e.dispatchThreads(metal.Size.of(c.experts, 1, 1), metal.Size.of(@min(c.experts, 256), 1, 1));
++            e.setPipeline(k.glue[1]);
++            e.setBuffer(c.ids.buffer, c.ids.offset, 0);
++            e.setBuffer(c.order.buffer, c.order.offset, 1);
++            e.setBytes(std.mem.asBytes(&args), 2);
++            e.dispatchThreads(metal.Size.of(picks, 1, 1), metal.Size.of(@min(picks, 256), 1, 1));
++            mm.rowSums(e, ups, @intCast(c.gate.params.group), ref(c.x), ref(c.x_sums), @intCast(c.rows), @intCast(c.hidden));
++            e.barrier();
++            const gate = matrix(c.gate, c.width);
++            const up = matrix(c.up, c.width);
++            const down = matrix(c.down, c.hidden);
++            mm.gatherGlu(e, ups, ref(c.x), ref(c.x_sums), gate, up, ref(c.offsets), ref(c.order), ref(c.act), @intCast(picks), @intCast(c.experts), @intCast(c.topk), std.math.inf(f32));
++            e.barrier();
++            mm.rowSums(e, downs, @intCast(c.down.params.group), ref(c.act), ref(c.act_sums), @intCast(picks), @intCast(c.width));
++            e.barrier();
++            mm.gatherTo(e, downs, ref(c.act), ref(c.act_sums), down, ref(c.offsets), ref(c.parts), ref(c.order), @intCast(picks), @intCast(c.experts));
++            e.barrier();
++            e.setPipeline(k.glue[2]);
++            for ([_]View{ c.parts, c.weights, c.shared, c.shared_gate, c.y }, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
++            e.setBytes(std.mem.asBytes(&args), 5);
++            e.dispatchThreads(metal.Size.of(c.hidden, c.rows, 1), metal.Size.of(256, 1, 1));
++            e.barrier();
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/metal_lanes.zig b/zig/src/families/qwen4/metal_lanes.zig
+index e5113d7a..e50c3dae 100644
+--- a/zig/src/families/qwen4/metal_lanes.zig
++++ b/zig/src/families/qwen4/metal_lanes.zig
+@@ -31,7 +31,7 @@ pub fn serves(p: wo.Params, first: usize) bool {
+ fn layout(p: wo.Params, y_stride: usize) lane.Layout {
+     const n: usize = @intCast(p.n);
+     const k: usize = @intCast(p.k);
+-    return .{ .n = n, .k = k, .format = .{ .bits = bitsOf(p).?, .group = 64 }, .sk = split(n, k), .precompute_sums = true, .reg = true, .rows = lane.reg_rows, .y_stride = y_stride, .inline_sums = true };
++    return .{ .n = n, .k = k, .format = .{ .bits = bitsOf(p).?, .group = 64 }, .sk = split(n, k), .precompute_sums = true, .reg = true, .rows = lane.max_reg_rows, .y_stride = y_stride, .inline_sums = true };
+ }
+ pub fn Lanes(comptime metal: type) type {
+     return struct {
+@@ -58,7 +58,7 @@ pub fn Lanes(comptime metal: type) type {
+         }
+         /// y[row * y_stride + column ..][0..n] = W x[row] for `rows` rows, each row's group sums added in the kernel.
+         pub fn encode(l: *Self, e: metal.ComputeEncoder, p: wo.Params, ref: Ref(metal.Buffer), rows: usize, x: View, y: View, y_stride: usize, column: usize) !void {
+-            if (rows == 0 or rows > lane.reg_rows) return error.Qwen4LaneRows;
++            if (rows == 0 or rows > lane.max_reg_rows) return error.Qwen4LaneRows;
+             const proj = try l.projection(p, y_stride);
+             try proj.encode(e, .{ .buf = x.buffer, .off = x.offset }, .{ .buf = ref.w }, .{ .buf = ref.sb }, .{ .buf = y.buffer, .off = y.offset + column * 2 }, @intCast(rows));
+             e.barrier();
+diff --git a/zig/src/families/qwen4/metal_ple.zig b/zig/src/families/qwen4/metal_ple.zig
+index 45915b09..05d801cc 100644
+--- a/zig/src/families/qwen4/metal_ple.zig
++++ b/zig/src/families/qwen4/metal_ple.zig
+@@ -63,15 +63,17 @@ pub fn Kernels(comptime metal: type) type {
+             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
+             k.* = undefined;
+         }
+-        pub fn encode(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize) !void {
++        /// `tail_stride`: the pitch of every row's kept tail, or null to keep the last row's alone.
++        pub fn encode(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: ?usize) !void {
+             return k.testEncode(session, rows, v, tail_stride, 0);
+         }
+-        pub fn testEncode(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize, repeat: u32) !void {
++        pub fn testEncode(k: *const Self, session: anytype, rows: usize, v: [11]View, kept: ?usize, repeat: u32) !void {
++            const tail_stride = kept orelse 0;
+             const c = k.c;
+             const wide = c.wide();
+             if (rows == 0 or rows > 128 or rows * wide > std.math.maxInt(i32) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
+             const tail = (c.ple_conv - 1) * c.ngram * wide * 2;
+-            const needs = [_]usize{ rows * (wide + c.hidden) * 2, rows * wide * 2, wide * 4, wide * 4, wide * 4, rows * wide * 2, rows * wide * 2, (tail + rows * wide * 2), wide * c.ple_conv * 4, tail, (rows - 1) * tail_stride + tail };
++            const needs = [_]usize{ rows * (wide + c.hidden) * 2, rows * wide * 2, wide * 4, wide * 4, wide * 4, rows * wide * 2, rows * wide * 2, (tail + rows * wide * 2), wide * c.ple_conv * 4, tail, if (kept == null) tail else (rows - 1) * tail_stride + tail };
+             if (session.queue.deviceId() != k.device.id) return error.Qwen4PleContext;
+             var ranges: [11]wo.Range = undefined;
+             for (v, needs, 0..) |view, n, i| {
+@@ -106,6 +108,7 @@ pub fn Kernels(comptime metal: type) type {
+             for (bind, 0..) |view, i| e.setBuffer(view.buffer, view.offset, i);
+             e.dispatchThreads(metal.Size.of(wide, rows, 1), metal.Size.of(256, 1, 1));
+             e.barrier();
++            if (kept == null) return session.copy(v[10].buffer, v[10].offset, v[7].buffer, v[7].offset + rows * wide * 2, tail);
+             for (0..rows) |r| try session.copy(v[10].buffer, v[10].offset + r * tail_stride, v[7].buffer, v[7].offset + (r + 1) * wide * 2, tail);
+         }
+     };
+diff --git a/zig/src/families/qwen4/metal_routed.zig b/zig/src/families/qwen4/metal_routed.zig
+index 0545d6ef..02e242fc 100644
+--- a/zig/src/families/qwen4/metal_routed.zig
++++ b/zig/src/families/qwen4/metal_routed.zig
+@@ -72,11 +72,13 @@ pub fn Kernels(comptime metal: type) type {
+             gate: Stored,
+             up: Stored,
+             down: Stored,
++            /// Stop after the picks: another encoder runs the experts.
++            picks_only: bool = false,
+         };
+         pub fn encode(k: *const Self, e: metal.ComputeEncoder, c: Call) !void {
+             if (e.deviceId() != k.device.id) return error.Qwen4RoutedContext;
+             var p = c.p;
+-            if (p.rows < 1 or p.rows > 128 or p.topk < 1 or p.topk > 16 or p.topk > p.experts or @mod(p.experts, 32) != 0 or p.experts > 1024 or p.width < 1 or p.hidden < 1) return error.Qwen4RoutedShape;
++            if (p.rows < 1 or p.rows > @as(c_int, if (c.picks_only) 2048 else 128) or p.topk < 1 or p.topk > 16 or p.topk > p.experts or @mod(p.experts, 32) != 0 or p.experts > 1024 or p.width < 1 or p.hidden < 1) return error.Qwen4RoutedShape;
+             const rows: usize = @intCast(p.rows);
+             const experts: usize = @intCast(p.experts);
+             const topk: usize = @intCast(p.topk);
+@@ -117,6 +119,7 @@ pub fn Kernels(comptime metal: type) type {
+             e.setBytes(std.mem.asBytes(&p), 3);
+             e.dispatchThreads(metal.Size.of(32, rows, 1), metal.Size.of(32, 1, 1));
+             e.barrier();
++            if (c.picks_only) return;
+             e.setPipeline(k.pipes[if (fast) 4 + 2 * chunks.index(gate) else 2]);
+             bind(e, 0, c.x);
+             bind(e, 1, c.ids);
+diff --git a/zig/src/families/qwen4/mtp_draft.zig b/zig/src/families/qwen4/mtp_draft.zig
+index cb44ebe6..055a6cd9 100644
+--- a/zig/src/families/qwen4/mtp_draft.zig
++++ b/zig/src/families/qwen4/mtp_draft.zig
+@@ -74,7 +74,18 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+                 if (lane.base + d.head.position(i) != item.start) return error.DraftContextGap;
+                 const bytes: [*]const u8 = @ptrFromInt(f.buffer + f.offset);
+                 var problem: cfg.Problem = .{};
+-                lane.first = try d.head.pass(i, bytes[0 .. @as(usize, f.rows) * f.row_bytes], item.follow, true, &problem);
++                // A prompt window's history rows join by their keys alone; the last row's pass heads the first draft.
++                var done: usize = 0;
++                if (item.prompt and f.rows > 1) {
++                    done = f.rows - 1;
++                    try d.head.absorb(i, bytes[0 .. done * f.row_bytes], item.follow[0..done], &problem);
++                }
++                while (done < f.rows) {
++                    const n = @min(@as(usize, 16), f.rows - done);
++                    const first = try d.head.pass(i, bytes[done * f.row_bytes ..][0 .. n * f.row_bytes], item.follow[done..][0..n], done + n == f.rows, &problem);
++                    done += n;
++                    if (done == f.rows) lane.first = first;
++                }
+                 lane.pending = item.follow[item.follow.len - 1];
+             }
+         }
+diff --git a/zig/src/families/qwen4/native_admission.zig b/zig/src/families/qwen4/native_admission.zig
+index 6f7a2877..f7b868e8 100644
+--- a/zig/src/families/qwen4/native_admission.zig
++++ b/zig/src/families/qwen4/native_admission.zig
+@@ -30,7 +30,18 @@ pub fn runtimeRouted(a: std.mem.Allocator, text: []const u8) bool {
+     if (hidden != .integer or layers != .integer or body.get("num_experts") == null) return false;
+     return hidden.integer != 2560 or layers.integer != 48;
+ }
+-pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null };
++/// `prompt_window`: the rows one stream's prompt window may hold; 0 keeps prompt windows at `window`.
++pub const Options = struct {
++    capacity: usize,
++    window: usize = 16,
++    streams: usize = 1,
++    budget: u64,
++    config_digest: ?[32]u8 = null,
++    prompt_window: usize = 0,
++    pub fn promptRows(o: Options) usize {
++        return @max(o.window, o.prompt_window);
++    }
++};
+ pub const Plan = struct {
+     rows: usize,
+     scratch: usize,
+@@ -44,18 +55,21 @@ pub const Plan = struct {
+         if (o.capacity == 0 or o.capacity > c.context or o.capacity > std.math.maxInt(i32)) return p.reject("--context");
+         if (o.window == 0 or o.window > 16) return p.reject("--window");
+         if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
++        if (o.prompt_window > 2048) return p.reject("--window");
+         const rows = @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
++        // A prompt window is one stream's alone and may be wider than every stream's verify rows together.
++        const most = @max(rows, o.promptRows());
+         // Temporary tensors are bounded for one layer; finishLayer reuses them only after its residual write.
+         var columns = try std.math.mul(usize, c.wide(), 64);
+         for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth(), c.topk * c.expert_width, c.shared_width, c.experts }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
+         columns = try std.math.add(usize, columns, c.vocab);
+-        var scratch = try std.math.mul(usize, try std.math.mul(usize, rows, columns), 2);
++        var scratch = try std.math.mul(usize, try std.math.mul(usize, most, columns), 2);
+         if (c.ple_count > 0) {
+             const tail = try std.math.mul(usize, c.ple_conv - 1, c.ngram);
+             const count = try std.math.mul(usize, try std.math.mul(usize, @min(o.streams, rows), tail), c.wide());
+             scratch = try std.math.add(usize, scratch, try std.math.mul(usize, count, 2));
+         }
+-        const call: qsa.Call = .{ .rows = @min(o.window, o.capacity), .start = 0, .capacity = o.capacity, .eps = c.eps };
++        const call: qsa.Call = .{ .rows = @min(@min(o.promptRows(), 128), o.capacity), .start = 0, .capacity = o.capacity, .eps = c.eps };
+         if (backend == .metal) {
+             const z = try @import("metal_attention.zig").sizes(g, call);
+             for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 03dbe02e..b79e4d64 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -107,7 +107,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                     if (o.lanes_fixed) return error.Qwen4PathDoesNotFit;
+                     continue;
+                 }
+-                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - draw, .config_digest = digest };
++                var options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .prompt_window = if (comptime @hasField(E.Gpu, "prompt")) 512 else 0, .streams = streams, .budget = room - cache - draw };
++                options.config_digest = digest;
+                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
+                     if (err == error.Qwen4PathDoesNotFit and !o.lanes_fixed) continue;
+                     return err;
+@@ -152,7 +153,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.core_ready = true;
+             var state = e.slots[0].state;
+             state.pos = 1;
+-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = 16, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = "Qwen4 dense, stored weights with bf16 activations" });
++            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = if (comptime @hasField(E.Gpu, "prompt")) 2048 else 16, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = "Qwen4 dense, stored weights with bf16 activations" });
+             h.host.health = .{ .ctx = h, .read = healthy };
+             h.host.explain = .{ .ctx = h, .text = explain };
+             h.host.cache = if (cache > 0) &h.store else null;
+@@ -180,6 +181,14 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 }
+                 cost.* = .{ .width = width, .ms = best };
+             }
++            // One prompt window, so its kernels compile here and not inside the first request.
++            if (comptime @hasField(E.Gpu, "prompt")) {
++                e.gpu.prompt = true;
++                defer e.gpu.prompt = false;
++                try e.forward(&.{.{ .state = &slot.state, .tokens = tokens[0..@min(16, e.o.window)], .ends = true }}, E.NoDraw{}, p);
++                try e.backend.drain();
++                try e.keep(slot, 0);
++            }
+             try e.release(slot);
+         }
+         fn healthy(p: *anyopaque) bool {
+diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
+index 571c8109..7db3839e 100644
+--- a/zig/src/families/qwen4/state.zig
++++ b/zig/src/families/qwen4/state.zig
+@@ -18,6 +18,8 @@ pub fn State(comptime B: type) type {
+         pos: usize = 0,
+         base_pos: usize = 0,
+         rows: usize = 0,
++        /// A prompt window keeps no row frames: stateful layers chain sub-calls and leave only its end state.
++        ends: bool = false,
+         phase: Phase = .empty,
+         base_valid: bool = false,
+         recorded: [cfg.max_layers]bool = @splat(false),
+@@ -70,7 +72,7 @@ pub fn State(comptime B: type) type {
+             return s.frame(1, range);
+         }
+         pub fn row(s: *const Self, index: usize, range: layout_.Range) !View {
+-            if ((s.phase != .working and s.phase != .verified) or index >= s.rows) return error.Qwen4StateRow;
++            if ((s.phase != .working and s.phase != .verified) or index >= s.rows or s.ends) return error.Qwen4StateRow;
+             return s.frame(index + 2, range);
+         }
+         /// One layer's outputs occupy the same range in each complete kept frame, separated by the frame stride.
+@@ -80,16 +82,34 @@ pub fn State(comptime B: type) type {
+             if (out.offset > s.bytes or out.len > s.bytes - out.offset) return error.Qwen4StateRange;
+             return out;
+         }
++        /// Sub-call `i` of `count` over a prompt window reads the state its predecessor left.
++        pub fn chainIn(s: *const Self, range: layout_.Range, i: usize, count: usize) !View {
++            if (s.phase != .working or !s.ends or i >= count) return error.Qwen4StateRow;
++            return if (i == 0) s.frame(0, range) else s.chainOut(range, i - 1, count);
++        }
++        /// The last sub-call writes the window's end frame; earlier ones alternate so no call reads what it writes.
++        pub fn chainOut(s: *const Self, range: layout_.Range, i: usize, count: usize) !View {
++            if (s.phase != .working or !s.ends or i >= count) return error.Qwen4StateRow;
++            return s.frame(2 + (count - 1 - i) % 2, range);
++        }
+         pub fn kv(s: *const Self, range: layout_.Range) !View {
+             if (range.offset > s.layout.kv_bytes or range.bytes > s.layout.kv_bytes - range.offset) return error.Qwen4StateRange;
+             return .{ .buffer = s.buffer, .offset = range.offset, .len = range.bytes };
+         }
+         pub fn canBegin(s: *const Self, rows: usize) !void {
++            return s.canBeginAs(rows, false);
++        }
++        pub fn canBeginAs(s: *const Self, rows: usize, ends: bool) !void {
+             if (s.phase != .ready) return error.Qwen4StatePhase;
+-            if (rows == 0 or rows > s.window or rows > s.layout.capacity - s.pos) return error.Qwen4StateCapacity;
++            if (rows == 0 or (!ends and rows > s.window) or (ends and s.window < 2) or rows > s.layout.capacity - s.pos) return error.Qwen4StateCapacity;
+         }
+         pub fn begin(s: *Self, rows: usize) !void {
+-            try s.canBegin(rows);
++            return s.beginAs(rows, false);
++        }
++        /// `ends`: a prompt window of any admitted row count, whose only kept state is its end.
++        pub fn beginAs(s: *Self, rows: usize, ends: bool) !void {
++            try s.canBeginAs(rows, ends);
++            s.ends = ends;
+             s.base_valid = false;
+             s.poison();
+             try s.backend.copy(s.buffer, s.layout.kv_bytes + s.layout.state_bytes, s.buffer, s.layout.kv_bytes, s.layout.state_bytes);
+@@ -119,8 +139,8 @@ pub fn State(comptime B: type) type {
+         }
+         /// The shared lane verifier passes a prefix count; no discarded row's recurrent state is replayed or reused.
+         pub fn keep(s: *Self, count: usize) !void {
+-            if (s.phase != .verified or count > s.rows) return error.Qwen4StatePhase;
+-            const source = if (count == 0) @as(usize, 1) else count + 1;
++            if (s.phase != .verified or count > s.rows or (s.ends and count != 0 and count != s.rows)) return error.Qwen4StatePhase;
++            const source = if (count == 0) @as(usize, 1) else if (s.ends) @as(usize, 2) else count + 1;
+             s.poison();
+             try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + source * s.layout.state_bytes, s.layout.state_bytes);
+             s.pos = s.base_pos + count;
+diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
+index d59b5f93..a3686755 100644
+--- a/zig/src/native/qwen4_metal.zig
++++ b/zig/src/native/qwen4_metal.zig
+@@ -20,6 +20,7 @@ const P = struct {
+         const p = try a.create(Self);
+         errdefer a.destroy(p);
+         p.a = a;
++        p.drafter = null;
+         const device = try M.Device.init();
+         errdefer device.deinit();
+         const queue = try device.queue();
+-- 
+2.43.0
+

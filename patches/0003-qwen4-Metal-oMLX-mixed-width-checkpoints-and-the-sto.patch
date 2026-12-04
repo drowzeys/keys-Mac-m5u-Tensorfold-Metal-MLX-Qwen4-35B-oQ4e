@@ -1,0 +1,1857 @@
+From a439fda3803449888b299783b0eaa38c5e8c4923 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:38:27 -0500
+Subject: [PATCH 3/4] qwen4 Metal: oMLX mixed-width checkpoints and the stored
+ MTP head as the draft source
+
+4-, 6- and 8-bit affine recipes a module, the sharded n-gram table, the checkpoint's own draft head through the
+lane wrapper, lane kernels for prompt windows, a wide-input projection and a BF16 router kernel.
+---
+ zig/kernels/metal/core/affine6.h              |  75 --------
+ zig/kernels/metal/core/affine6_rows.metal     |  16 --
+ .../metal/core/affine_chunk_rows.metal        |  46 +++++
+ zig/kernels/metal/core/affine_chunks.h        |  98 +++++++++++
+ zig/kernels/metal/core/draft_fuse.metal       |  41 +++++
+ zig/kernels/metal/core/routed_rows.metal      |  48 ++++--
+ zig/qwen4_core_metal.zig                      |   1 +
+ zig/src/families/qwen4/device_weights.zig     |  21 ++-
+ zig/src/families/qwen4/engine.zig             |  20 ++-
+ zig/src/families/qwen4/gpu_ops.zig            |  15 +-
+ zig/src/families/qwen4/head.zig               | 160 ++++++++++++++++++
+ zig/src/families/qwen4/lanes_adapter.zig      |   7 +-
+ zig/src/families/qwen4/metal_affine6.zig      |  67 --------
+ zig/src/families/qwen4/metal_chunks.zig       | 114 +++++++++++++
+ zig/src/families/qwen4/metal_gpu.zig          |  77 ++++++++-
+ zig/src/families/qwen4/metal_lanes.zig        |  85 ++++++++++
+ zig/src/families/qwen4/metal_routed.zig       |  23 ++-
+ zig/src/families/qwen4/model.zig              |  27 ++-
+ zig/src/families/qwen4/mtp_draft.zig          | 136 +++++++++++++++
+ zig/src/families/qwen4/native_host.zig        |  25 ++-
+ zig/src/families/qwen4/reader.zig             |  13 +-
+ zig/src/families/qwen4/state.zig              |   5 +
+ zig/src/families/qwen4/weights.zig            |  77 +++++++--
+ zig/src/native/qwen4_draft.zig                |  14 +-
+ zig/src/native/qwen4_metal.zig                |   4 +-
+ 25 files changed, 990 insertions(+), 225 deletions(-)
+ delete mode 100644 zig/kernels/metal/core/affine6.h
+ delete mode 100644 zig/kernels/metal/core/affine6_rows.metal
+ create mode 100644 zig/kernels/metal/core/affine_chunk_rows.metal
+ create mode 100644 zig/kernels/metal/core/affine_chunks.h
+ create mode 100644 zig/kernels/metal/core/draft_fuse.metal
+ create mode 100644 zig/src/families/qwen4/head.zig
+ delete mode 100644 zig/src/families/qwen4/metal_affine6.zig
+ create mode 100644 zig/src/families/qwen4/metal_chunks.zig
+ create mode 100644 zig/src/families/qwen4/metal_lanes.zig
+ create mode 100644 zig/src/families/qwen4/mtp_draft.zig
+
+diff --git a/zig/kernels/metal/core/affine6.h b/zig/kernels/metal/core/affine6.h
+deleted file mode 100644
+index 981ff5ed..00000000
+--- a/zig/kernels/metal/core/affine6.h
++++ /dev/null
+@@ -1,75 +0,0 @@
+-// MLX 6-bit affine rows in 16-code chunks: three aligned words a chunk, one scale and bias a group, FP32 sums.
+-#ifndef TF_AFFINE6_BODY
+-#define TF_AFFINE6_BODY
+-struct TfAffine6 {
+-    int rows, n, k, x_stride;
+-    int out_stride, out_offset, scale_kind, group_shift;
+-};
+-inline float a6_bf(ushort bits) { return as_type<float>(uint(bits) << 16); }
+-inline ushort a6_round(float x) {
+-    const uint bits = as_type<uint>(x);
+-    if ((bits & 0x7fffffffu) > 0x7f800000u) return ushort((bits >> 16) | 0x40u);
+-    return ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+-}
+-inline float a6_meta(device const uchar* m, ulong i, int kind) {
+-    if (kind == 2) return ((device const float*)m)[i];
+-    const ushort bits = ((device const ushort*)m)[i];
+-    return kind == 0 ? a6_bf(bits) : float(as_type<half>(bits));
+-}
+-// The 16 codes of one chunk, in stream order.
+-inline void a6_codes(device const uint* w, thread float* q) {
+-    const uint w0 = w[0], w1 = w[1], w2 = w[2];
+-    q[0] = float(w0 & 63u);
+-    q[1] = float((w0 >> 6) & 63u);
+-    q[2] = float((w0 >> 12) & 63u);
+-    q[3] = float((w0 >> 18) & 63u);
+-    q[4] = float((w0 >> 24) & 63u);
+-    q[5] = float(((w0 >> 30) | (w1 << 2)) & 63u);
+-    q[6] = float((w1 >> 4) & 63u);
+-    q[7] = float((w1 >> 10) & 63u);
+-    q[8] = float((w1 >> 16) & 63u);
+-    q[9] = float((w1 >> 22) & 63u);
+-    q[10] = float(((w1 >> 28) | (w2 << 4)) & 63u);
+-    q[11] = float((w2 >> 2) & 63u);
+-    q[12] = float((w2 >> 8) & 63u);
+-    q[13] = float((w2 >> 14) & 63u);
+-    q[14] = float((w2 >> 20) & 63u);
+-    q[15] = float(w2 >> 26);
+-}
+-// A chunk's inputs and their sum, the bias term's factor.
+-inline float a6_inputs(device const ushort* x, thread float* v) {
+-    float sum = 0.0f;
+-    for (int i = 0; i < 16; i++) {
+-        v[i] = a6_bf(x[i]);
+-        sum += v[i];
+-    }
+-    return sum;
+-}
+-inline float a6_dot(device const uint* w, const thread float* v) {
+-    float q[16];
+-    a6_codes(w, q);
+-    float dq = 0.0f;
+-    for (int i = 0; i < 16; i++) dq = fma(q[i], v[i], dq);
+-    return dq;
+-}
+-// Lane `lane` of output `col`: chunks lane, lane + 32, ... of the stored row against the inputs at `x`.
+-inline float a6_lane(device const ushort* x, device const uint* w, device const uchar* s, device const uchar* b,
+-                     ulong col, int k, int group_shift, int kind, int lane) {
+-    const int chunks = k >> 4;
+-    device const uint* row = w + col * ulong(chunks * 3);
+-    const ulong meta = col * ulong(k >> group_shift);
+-    float partial = 0.0f;
+-    for (int c = lane; c < chunks; c += 32) {
+-        float v[16];
+-        const float sum = a6_inputs(x + c * 16, v);
+-        const ulong g = meta + ulong((c << 4) >> group_shift);
+-        partial += a6_meta(s, g, kind) * a6_dot(row + c * 3, v) + a6_meta(b, g, kind) * sum;
+-    }
+-    return partial;
+-}
+-// The lanes of one simdgroup in a fixed pairing order.
+-inline float a6_reduce(float partial) {
+-    for (uint offset = 16; offset; offset >>= 1) partial += simd_shuffle_xor(partial, offset);
+-    return partial;
+-}
+-#endif
+diff --git a/zig/kernels/metal/core/affine6_rows.metal b/zig/kernels/metal/core/affine6_rows.metal
+deleted file mode 100644
+index e22669ff..00000000
+--- a/zig/kernels/metal/core/affine6_rows.metal
++++ /dev/null
+@@ -1,16 +0,0 @@
+-// MLX 6-bit affine projection rows; the build prefixes the shared chunk header at the marker.
+-#include <metal_stdlib>
+-using namespace metal;
+-// TF_AFFINE6_HEADER
+-
+-// ((n + 3) / 4, rows) groups of 128: out[row * out_stride + out_offset + col] = bf16(W[col] . x[row]).
+-[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_affine6_rows(
+-    device const ushort* x [[buffer(0)]], device const uint* w [[buffer(1)]],
+-    device const uchar* s [[buffer(2)]], device const uchar* b [[buffer(3)]],
+-    device ushort* out [[buffer(4)]], constant TfAffine6& p [[buffer(5)]],
+-    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+-    const int lane = lid & 31, col = int(group.x) * 4 + int(lid >> 5), row = int(group.y);
+-    if (col >= p.n || row >= p.rows) return;
+-    const float total = a6_reduce(a6_lane(x + ulong(row) * p.x_stride, w, s, b, ulong(col), p.k, p.group_shift, p.scale_kind, lane));
+-    if (lane == 0) out[ulong(row) * p.out_stride + p.out_offset + col] = a6_round(total);
+-}
+diff --git a/zig/kernels/metal/core/affine_chunk_rows.metal b/zig/kernels/metal/core/affine_chunk_rows.metal
+new file mode 100644
+index 00000000..9350900b
+--- /dev/null
++++ b/zig/kernels/metal/core/affine_chunk_rows.metal
+@@ -0,0 +1,46 @@
++// MLX 4-, 6- and 8-bit affine projection rows. The build puts the shared chunk header at the marker and compiles
++// the kernel below it once a code width, with TF_BITS and the kernel's name defined for that width.
++#include <metal_stdlib>
++using namespace metal;
++// TF_AFFINE_CHUNKS_HEADER
++
++// ((n + 3) / 4, rows) groups of 128: out[row * out_stride + out_offset + col] = bf16(W[col] . x[row]).
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_affine_chunk_rows(
++    device const ushort* x [[buffer(0)]], device const uint* w [[buffer(1)]],
++    device const uchar* s [[buffer(2)]], device const uchar* b [[buffer(3)]],
++    device ushort* out [[buffer(4)]], constant TfAffineChunks& p [[buffer(5)]],
++    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    const int lane = lid & 31, col = int(group.x) * 4 + int(lid >> 5), row = int(group.y);
++    if (col >= p.n || row >= p.rows) return;
++    const float total = ac_reduce(ac_lane(x + ulong(row) * p.x_stride, w, s, b, ulong(col), p.k, p.group_shift, p.scale_kind, lane, TF_BITS));
++    if (lane == 0) out[ulong(row) * p.out_stride + p.out_offset + col] = ac_round(total);
++}
++
++// (n, rows) groups of p.lanes threads: one output a group for wide inputs, a lane taking chunks lane, lane + lanes,
++// ... so no lane walks many chunks; simdgroup sums join in simdgroup order.
++[[max_total_threads_per_threadgroup(1024)]] [[kernel]] void tf_affine_chunk_wide(
++    device const ushort* x [[buffer(0)]], device const uint* w [[buffer(1)]],
++    device const uchar* s [[buffer(2)]], device const uchar* b [[buffer(3)]],
++    device ushort* out [[buffer(4)]], constant TfAffineChunks& p [[buffer(5)]],
++    uint lid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint2 group [[threadgroup_position_in_grid]]) {
++    threadgroup float part[32];
++    const int col = int(group.x), row = int(group.y), chunks = p.k >> 4, words = TF_BITS >> 1;
++    device const uint* wr = w + ulong(col) * ulong(chunks * words);
++    device const ushort* xr = x + ulong(row) * p.x_stride;
++    const ulong meta = ulong(col) * ulong(p.k >> p.group_shift);
++    float partial = 0.0f;
++    for (int c = int(lid); c < chunks; c += p.lanes) {
++        float v[16];
++        const float sum = ac_inputs(xr + c * 16, v);
++        const ulong g = meta + ulong((c << 4) >> p.group_shift);
++        partial += ac_meta(s, g, p.scale_kind) * ac_dot(wr + c * words, v, TF_BITS) + ac_meta(b, g, p.scale_kind) * sum;
++    }
++    partial = ac_reduce(partial);
++    if ((lid & 31) == 0) part[sg] = partial;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (lid != 0) return;
++    float total = 0.0f;
++    for (int i = 0; i < p.lanes / 32; i++) total += part[i];
++    out[ulong(row) * p.out_stride + p.out_offset + col] = ac_round(total);
++}
+diff --git a/zig/kernels/metal/core/affine_chunks.h b/zig/kernels/metal/core/affine_chunks.h
+new file mode 100644
+index 00000000..32a3844c
+--- /dev/null
++++ b/zig/kernels/metal/core/affine_chunks.h
+@@ -0,0 +1,98 @@
++// MLX 4-, 6- and 8-bit affine rows in 16-code chunks of bits / 2 aligned words: one scale and bias a group, FP32 sums.
++#ifndef TF_AFFINE_CHUNKS_BODY
++#define TF_AFFINE_CHUNKS_BODY
++struct TfAffineChunks {
++    int rows, n, k, x_stride;
++    int out_stride, out_offset, scale_kind, group_shift;
++    int bits, lanes, reserved1, reserved2;
++};
++inline float ac_bf(ushort bits) { return as_type<float>(uint(bits) << 16); }
++inline ushort ac_round(float x) {
++    const uint bits = as_type<uint>(x);
++    if ((bits & 0x7fffffffu) > 0x7f800000u) return ushort((bits >> 16) | 0x40u);
++    return ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
++}
++inline float ac_meta(device const uchar* m, ulong i, int kind) {
++    if (kind == 2) return ((device const float*)m)[i];
++    const ushort bits = ((device const ushort*)m)[i];
++    return kind == 0 ? ac_bf(bits) : float(as_type<half>(bits));
++}
++// The 16 codes of one chunk, in stream order: `bits` of 4, 6 or 8 a code.
++inline void ac_codes(device const uint* w, thread float* q, int bits) {
++    if (bits == 4) {
++        for (int i = 0; i < 16; i++) q[i] = float((w[i >> 3] >> (4 * (i & 7))) & 15u);
++        return;
++    }
++    if (bits == 8) {
++        for (int i = 0; i < 16; i++) q[i] = float((w[i >> 2] >> (8 * (i & 3))) & 255u);
++        return;
++    }
++    const uint w0 = w[0], w1 = w[1], w2 = w[2];
++    q[0] = float(w0 & 63u);
++    q[1] = float((w0 >> 6) & 63u);
++    q[2] = float((w0 >> 12) & 63u);
++    q[3] = float((w0 >> 18) & 63u);
++    q[4] = float((w0 >> 24) & 63u);
++    q[5] = float(((w0 >> 30) | (w1 << 2)) & 63u);
++    q[6] = float((w1 >> 4) & 63u);
++    q[7] = float((w1 >> 10) & 63u);
++    q[8] = float((w1 >> 16) & 63u);
++    q[9] = float((w1 >> 22) & 63u);
++    q[10] = float(((w1 >> 28) | (w2 << 4)) & 63u);
++    q[11] = float((w2 >> 2) & 63u);
++    q[12] = float((w2 >> 8) & 63u);
++    q[13] = float((w2 >> 14) & 63u);
++    q[14] = float((w2 >> 20) & 63u);
++    q[15] = float(w2 >> 26);
++}
++// A chunk's inputs and their sum, the bias term's factor.
++inline float ac_inputs(device const ushort* x, thread float* v) {
++    float sum = 0.0f;
++    for (int i = 0; i < 16; i++) {
++        v[i] = ac_bf(x[i]);
++        sum += v[i];
++    }
++    return sum;
++}
++inline float ac_dot(device const uint* w, const thread float* v, int bits) {
++    float q[16];
++    ac_codes(w, q, bits);
++    float dq = 0.0f;
++    for (int i = 0; i < 16; i++) dq = fma(q[i], v[i], dq);
++    return dq;
++}
++// Code i of a chunk held in registers: the widths' shifts fold when i and bits are constants.
++inline uint ac_code(uint w0, uint w1, uint w2, uint w3, int i, int bits) {
++    if (bits == 4) return ((i < 8 ? w0 : w1) >> (4 * (i & 7))) & 15u;
++    if (bits == 8) { const uint w = i < 4 ? w0 : i < 8 ? w1 : i < 12 ? w2 : w3; return (w >> (8 * (i & 3))) & 255u; }
++    const int bit = 6 * i, word = bit >> 5, off = bit & 31;
++    const uint lo = word == 0 ? w0 : word == 1 ? w1 : w2, hi = word == 0 ? w1 : w2;
++    return off <= 26 ? (lo >> off) & 63u : ((lo >> off) | (hi << (32 - off))) & 63u;
++}
++// One input of a chunk at cx: its product joins dq and its value joins sum, in stream order.
++#define AC_STEP(i) { const float xv = ac_bf(cx[i]); dq = fma(float(ac_code(w0, w1, w2, w3, i, bits)), xv, dq); sum += xv; }
++// Lane `lane` of output `col`: chunks lane, lane + 32, ... of the stored row against the inputs at `x`.
++inline float ac_lane(device const ushort* x, device const uint* w, device const uchar* s, device const uchar* b,
++                     ulong col, int k, int group_shift, int kind, int lane, int bits) {
++    const int chunks = k >> 4, words = bits >> 1;
++    device const uint* row = w + col * ulong(chunks * words);
++    const ulong meta = col * ulong(k >> group_shift);
++    float partial = 0.0f;
++    for (int c = lane; c < chunks; c += 32) {
++        device const uint* cw = row + c * words;
++        device const ushort* cx = x + c * 16;
++        const uint w0 = cw[0], w1 = cw[1], w2 = bits > 4 ? cw[2] : 0u, w3 = bits > 6 ? cw[3] : 0u;
++        float dq = 0.0f, sum = 0.0f;
++        AC_STEP(0) AC_STEP(1) AC_STEP(2) AC_STEP(3) AC_STEP(4) AC_STEP(5) AC_STEP(6) AC_STEP(7)
++        AC_STEP(8) AC_STEP(9) AC_STEP(10) AC_STEP(11) AC_STEP(12) AC_STEP(13) AC_STEP(14) AC_STEP(15)
++        const ulong g = meta + ulong((c << 4) >> group_shift);
++        partial += ac_meta(s, g, kind) * dq + ac_meta(b, g, kind) * sum;
++    }
++    return partial;
++}
++// The lanes of one simdgroup in a fixed pairing order.
++inline float ac_reduce(float partial) {
++    for (uint offset = 16; offset; offset >>= 1) partial += simd_shuffle_xor(partial, offset);
++    return partial;
++}
++#endif
+diff --git a/zig/kernels/metal/core/draft_fuse.metal b/zig/kernels/metal/core/draft_fuse.metal
+new file mode 100644
+index 00000000..edc52245
+--- /dev/null
++++ b/zig/kernels/metal/core/draft_fuse.metal
+@@ -0,0 +1,41 @@
++// A stored draft head's input: RMS-normed rows, then each residual stream's projection plus the token's.
++#include <metal_stdlib>
++using namespace metal;
++struct TfRowsRms { uint rows, width; float eps; };
++// One threadgroup of 256 a row: y = bf16(x * rsqrt(mean(x^2) + eps) * weight), FP32 sums by thread, then simdgroup.
++[[max_total_threads_per_threadgroup(256)]] [[kernel]] void tf_rows_rms(
++    device const bfloat* x [[buffer(0)]], device const float* weight [[buffer(1)]], device bfloat* y [[buffer(2)]],
++    constant TfRowsRms& p [[buffer(3)]], uint t [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
++    threadgroup float sums[8];
++    threadgroup float inverse[1];
++    const uint row = tg.x;
++    if (row >= p.rows) return;
++    const device bfloat* xr = x + ulong(row) * p.width;
++    float acc = 0.0f;
++    for (uint i = t; i < p.width; i += 256) {
++        const float v = float(xr[i]);
++        acc = fma(v, v, acc);
++    }
++    acc = simd_sum(acc);
++    if (lane == 0) sums[sg] = acc;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (t == 0) {
++        float total = 0.0f;
++        for (uint k = 0; k < 8; k++) total += sums[k];
++        inverse[0] = rsqrt(total / float(p.width) + p.eps);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float scale = inverse[0];
++    for (uint i = t; i < p.width; i += 256) y[ulong(row) * p.width + i] = bfloat(float(xr[i]) * scale * weight[i]);
++}
++struct TfDraftFuse { uint rows, hidden, streams; };
++// out[row, stream, d] = bf16(token[row, d] + streams[row, stream, d]).
++[[kernel]] void tf_draft_fuse(device const bfloat* token [[buffer(0)]], device const bfloat* streams [[buffer(1)]],
++                              device bfloat* out [[buffer(2)]], constant TfDraftFuse& p [[buffer(3)]],
++                              uint2 at [[thread_position_in_grid]]) {
++    const uint wide = p.hidden * p.streams;
++    if (at.x >= wide || at.y >= p.rows) return;
++    const ulong i = ulong(at.y) * wide + at.x;
++    out[i] = bfloat(float(token[ulong(at.y) * p.hidden + at.x % p.hidden]) + float(streams[i]));
++}
+diff --git a/zig/kernels/metal/core/routed_rows.metal b/zig/kernels/metal/core/routed_rows.metal
+index d83ce3ae..c024aa35 100644
+--- a/zig/kernels/metal/core/routed_rows.metal
++++ b/zig/kernels/metal/core/routed_rows.metal
+@@ -11,7 +11,7 @@ using namespace metal;
+ #define TF_FMA fma
+ #define TF_HALF(bits) float(as_type<half>(ushort(bits)))
+ // TF_WEIGHT_ONLY_HEADER
+-// TF_AFFINE6_HEADER
++// TF_AFFINE_CHUNKS_HEADER
+ 
+ struct TfRouted {
+     int rows, experts, topk, width;
+@@ -51,6 +51,27 @@ inline float tf_routed_sigmoid(float x) {
+     if (lane == 0) logits[ulong(row) * p.n + col] = total;
+ }
+ 
++// tf_routed_logits for a BF16 router: the same lane, group and reduction order read without the format branches.
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed_logits_bf16(
++    device const ushort* x [[buffer(0)]], device const ushort* w [[buffer(1)]],
++    device const uchar* s [[buffer(2)]], device const uchar* b [[buffer(3)]],
++    device float* logits [[buffer(4)]], constant TfWeightOnly& p [[buffer(5)]],
++    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    const int lane = lid & 31, col = int(group.x) * 4 + int(lid >> 5), row = int(group.y);
++    if (col >= p.n || row >= p.rows) return;
++    device const ushort* xr = x + ulong(row) * p.k;
++    device const ushort* wr = w + ulong(col) * p.k;
++    float total = 0.0f;
++    for (int first = 0; first < p.k; first += p.group) {
++        const int end = min(first + p.group, p.k);
++        float partial = 0.0f;
++        for (int k = first + lane; k < end; k += 32) partial = fma(tf_wo_bf(xr[k]), tf_wo_bf(wr[k]), partial);
++        for (int offset = 16; offset; offset >>= 1) partial += simd_shuffle_xor(partial, offset);
++        total += partial;
++    }
++    if (lane == 0) logits[ulong(row) * p.n + col] = total;
++}
++
+ // One simdgroup a row: lane l holds logits l, l + 32, ...; a round takes the largest (lowest id on a tie),
+ // then the softmax over the picks. `experts` is a multiple of 32, at most 1024.
+ [[kernel]] void tf_routed_pick(
+@@ -129,8 +150,9 @@ inline float tf_routed_sigmoid(float x) {
+     if (lane == 0) y[ulong(row) * r.hidden + d] = tf_wo_round(tf_routed_bf(acc) + kept);
+ }
+ 
+-// tf_routed_gate_up for 6-bit stacked experts: both products read one decode of the chunk's inputs.
+-[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed6_gate_up(
++// TF_CHUNK_KERNELS: the build compiles everything below once a code width (TF_BITS, kernel names defined for it).
++// tf_routed_gate_up for 4-, 6- or 8-bit stacked experts: both products read one decode of the chunk's inputs.
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed_chunk_gate_up(
+     device const ushort* x [[buffer(0)]], device const uint* ids [[buffer(1)]],
+     device const uint* gw [[buffer(2)]], device const uchar* gs [[buffer(3)]], device const uchar* gb [[buffer(4)]],
+     device const uint* uw [[buffer(5)]], device const uchar* us [[buffer(6)]], device const uchar* ub [[buffer(7)]],
+@@ -138,25 +160,25 @@ inline float tf_routed_sigmoid(float x) {
+     uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+     const int lane = lid & 31, i = int(group.x) * 4 + int(lid >> 5), slot = int(group.y);
+     if (i >= r.width || slot >= r.rows * r.topk) return;
+-    const int chunks = p.k >> 4, shift = r.group_shift;
++    const int chunks = p.k >> 4, shift = r.group_shift, bits = TF_BITS, words = bits >> 1;
+     const ulong col = ulong(ids[slot]) * r.width + i, meta = col * ulong(p.k >> shift);
+     device const ushort* xr = x + ulong(slot / r.topk) * p.k;
+-    device const uint* gr = gw + col * ulong(chunks * 3);
+-    device const uint* ur = uw + col * ulong(chunks * 3);
++    device const uint* gr = gw + col * ulong(chunks * words);
++    device const uint* ur = uw + col * ulong(chunks * words);
+     float gate = 0.0f, up = 0.0f;
+     for (int c = lane; c < chunks; c += 32) {
+         float v[16];
+-        const float sum = a6_inputs(xr + c * 16, v);
++        const float sum = ac_inputs(xr + c * 16, v);
+         const ulong at = meta + ulong((c << 4) >> shift);
+-        gate += a6_meta(gs, at, p.scale_kind) * a6_dot(gr + c * 3, v) + a6_meta(gb, at, p.scale_kind) * sum;
+-        up += a6_meta(us, at, p.scale_kind) * a6_dot(ur + c * 3, v) + a6_meta(ub, at, p.scale_kind) * sum;
++        gate += ac_meta(gs, at, p.scale_kind) * ac_dot(gr + c * words, v, bits) + ac_meta(gb, at, p.scale_kind) * sum;
++        up += ac_meta(us, at, p.scale_kind) * ac_dot(ur + c * words, v, bits) + ac_meta(ub, at, p.scale_kind) * sum;
+     }
+-    const float g = tf_routed_bf(a6_reduce(gate)), u = tf_routed_bf(a6_reduce(up));
++    const float g = tf_routed_bf(ac_reduce(gate)), u = tf_routed_bf(ac_reduce(up));
+     if (lane == 0) act[ulong(slot) * r.width + i] = tf_wo_round(tf_routed_silu(g) * u);
+ }
+ 
+-// tf_routed_down for 6-bit stacked experts.
+-[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed6_down(
++// tf_routed_down for 4-, 6- or 8-bit stacked experts.
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed_chunk_down(
+     device const ushort* act [[buffer(0)]], device const uint* ids [[buffer(1)]], device const float* weights [[buffer(2)]],
+     device const uint* dw [[buffer(3)]], device const uchar* ds [[buffer(4)]], device const uchar* db [[buffer(5)]],
+     device const ushort* shared [[buffer(6)]], device const ushort* shared_gate [[buffer(7)]],
+@@ -168,7 +190,7 @@ inline float tf_routed_sigmoid(float x) {
+     for (int j = 0; j < r.topk; j++) {
+         const int slot = row * r.topk + j;
+         const ulong col = ulong(ids[slot]) * r.hidden + d;
+-        const float t = tf_routed_bf(a6_reduce(a6_lane(act + ulong(slot) * p.k, dw, ds, db, col, p.k, r.group_shift, p.scale_kind, lane)));
++        const float t = tf_routed_bf(ac_reduce(ac_lane(act + ulong(slot) * p.k, dw, ds, db, col, p.k, r.group_shift, p.scale_kind, lane, TF_BITS)));
+         acc += weights[slot] * t;
+     }
+     const float gate = tf_routed_sigmoid(tf_wo_bf(shared_gate[row]));
+diff --git a/zig/qwen4_core_metal.zig b/zig/qwen4_core_metal.zig
+index 5189208e..8426ece7 100644
+--- a/zig/qwen4_core_metal.zig
++++ b/zig/qwen4_core_metal.zig
+@@ -6,6 +6,7 @@ pub const Checkpoint = checkpoint.Checkpoint;
+ pub const safetensors = owner.safetensors;
+ pub const quant = owner.quant;
+ pub const weight_only = owner.weight_only;
++pub const lane_projection = owner.lane_projection;
+ pub const weight_only_metal_adapter = owner.weight_only_metal_adapter;
+ pub const hc_activation = owner.hc_activation;
+ pub const hc_activation_metal_adapter = owner.hc_activation_metal_adapter;
+diff --git a/zig/src/families/qwen4/device_weights.zig b/zig/src/families/qwen4/device_weights.zig
+index 2f3a8f5b..40d316e4 100644
+--- a/zig/src/families/qwen4/device_weights.zig
++++ b/zig/src/families/qwen4/device_weights.zig
+@@ -8,7 +8,7 @@ const st = @import("core").safetensors;
+ const quant = @import("core").quant;
+ 
+ pub fn centeredNorm(name: []const u8) bool {
+-    for ([_][]const u8{ ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight" }) |tail|
++    for ([_][]const u8{ ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight", ".pre_fc_norm_embedding.weight", ".pre_fc_norm_hidden.weight" }) |tail|
+         if (std.mem.endsWith(u8, name, tail)) return true;
+     return false;
+ }
+@@ -24,6 +24,8 @@ pub fn Placed(comptime B: type) type {
+             params: wo.Params,
+             /// The first stored output row this projection reads; its `params.n` rows follow it.
+             first: usize = 0,
++            /// A backend's repacked copy of the whole matrix for its row-block kernels (Metal lanes), when it made one.
++            lane: ?struct { w: B.Buffer, sb: B.Buffer } = null,
+             /// The byte offsets of row `first` in the weight, scale and bias buffers.
+             pub fn offsets(m: Matrix) [3]usize {
+                 const k: usize = @intCast(m.params.k);
+@@ -45,6 +47,7 @@ pub fn Placed(comptime B: type) type {
+                 if (n == 0 or first > @as(usize, @intCast(m.params.n)) or n > @as(usize, @intCast(m.params.n)) - first) return error.Qwen4ProjectionShape;
+                 var out = m;
+                 out.first = m.first + first;
++                out.lane = null;
+                 out.params.n = @intCast(n);
+                 return out;
+             }
+@@ -56,6 +59,7 @@ pub fn Placed(comptime B: type) type {
+         c: *const cfg.Config,
+         matrices: std.StringHashMapUnmanaged(Matrix) = .empty,
+         vectors: std.StringHashMapUnmanaged(B.Buffer) = .empty,
++        recipes: std.StringHashMapUnmanaged(@import("quant.zig").Recipe) = .empty,
+         allocations: std.ArrayList(B.Buffer) = .empty,
+         dummy: B.Buffer = undefined,
+         bytes: u64 = 0,
+@@ -104,8 +108,11 @@ pub fn Placed(comptime B: type) type {
+             }
+             return self.put(t.bytes);
+         }
++        pub fn has(self: *Self, name: []const u8) bool {
++            return self.reader.header.contains(name);
++        }
+         pub fn take(self: *Self, name: []const u8, want: schema.Want) !void {
+-            if (want.role == .integer_vector) return;
++            if (want.role == .integer_vector or want.role == .unit_scale) return;
+             if (want.role == .embedding and !(self.c.tie_embeddings and std.mem.endsWith(u8, name, "embed_tokens"))) return;
+             const mem = self.storage.allocator();
+             if (want.role != .matrix and want.role != .embedding) {
+@@ -160,12 +167,20 @@ pub fn Placed(comptime B: type) type {
+             _ = try wo.validate(p);
+             try self.matrices.put(mem, try mem.dupe(u8, name), .{ .weight = weight, .scales = scale, .biases = biases, .params = p });
+         }
++        /// A lookup table's recipe, resolved against the config's per-module declarations once.
++        fn recipeOf(self: *Self, name: []const u8, problem: *cfg.Problem) !@import("quant.zig").Recipe {
++            if (self.recipes.get(name)) |known| return known;
++            const recipe = try self.c.quant.of(name, problem);
++            const mem = self.storage.allocator();
++            try self.recipes.put(mem, try mem.dupe(u8, name), recipe);
++            return recipe;
++        }
+         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
+         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
+             const w = try self.tensor(name, "weight");
+             if (w.rank != 2) return error.Qwen4LookupShape;
+             if (id >= w.shape[0]) return error.TokenOutOfRange;
+-            const recipe = try self.c.quant.of(name, problem);
++            const recipe = try self.recipeOf(name, problem);
+             const width = out.len;
+             const stored_width = switch (recipe.format) {
+                 .bf16, .fp8 => w.shape[1],
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index 2d4189d9..b8e82afd 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -36,6 +36,7 @@ pub fn Engine(comptime G: type) type {
+         created: usize = 0,
+         /// A drafter's tapped layers (empty: none): tap L is layer L + 1's mixed attention input, kept each forward.
+         taps: []const u32 = &.{},
++        tap_residual: bool = false,
+         failed: std.atomic.Value(bool) = .init(false),
+         pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, b: *B, o: admission.Options, p: *cfg.Problem, loader: anytype) !*Self {
+             // A supplied backend may not transfer pending work into a new engine's cold teardown path.
+@@ -65,6 +66,8 @@ pub fn Engine(comptime G: type) type {
+             e.plan = try admission.Plan.make(&e.c, G.kind, bytes, o, p);
+             e.weights = try Placed.open(a, b, &e.reader, &e.c, e.plan.weights, p);
+             e.stage = .weights;
++            // A backend may keep its own layout of the placed matrices before the model borrows them.
++            if (@hasDecl(G, "adopt")) try G.adopt(a, b, &e.weights);
+             e.model = try Model.init(a, &e.weights, p);
+             e.stage = .model;
+             if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+@@ -109,10 +112,19 @@ pub fn Engine(comptime G: type) type {
+         /// Before any forward: the layers whose stream means a drafter reads, with one window of rows a slot.
+         pub fn prepareTaps(e: *Self, taps: []const u32) !void {
+             if (e.taps.len != 0 or taps.len == 0 or taps.len > 8) return error.Qwen4TapShape;
+-            for (taps) |tap| if (tap + 1 >= e.c.layers) return error.Qwen4TapShape;
+-            for (e.slots) |*slot| slot.taps = try e.backend.allocate(e.o.window * taps.len * e.c.hidden * 2);
++            // The last layer alone names the whole residual before the mixer: the stored draft head's input.
++            e.tap_residual = taps.len == 1 and taps[0] + 1 == e.c.layers;
++            if (!e.tap_residual) for (taps) |tap| if (tap + 1 >= e.c.layers) return error.Qwen4TapShape;
++            for (e.slots) |*slot| slot.taps = try e.backend.allocate(e.o.window * e.tapRowBytes(taps.len));
+             e.taps = taps;
+         }
++        fn tapRowBytes(e: *const Self, taps: usize) usize {
++            return if (e.tap_residual) e.c.wide() * 2 else taps * e.c.hidden * 2;
++        }
++        /// A tapped row's bytes as `features` hands it to a drafter.
++        pub fn tapBytes(e: *const Self) usize {
++            return e.tapRowBytes(e.taps.len);
++        }
+         pub fn healthy(e: *const Self) bool {
+             return !e.failed.load(.acquire);
+         }
+@@ -179,14 +191,14 @@ pub fn Engine(comptime G: type) type {
+             }
+             try e.scratch.rewind(0);
+             try batch.begin();
+-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .taps = e.taps };
++            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .taps = if (e.tap_residual) &.{} else e.taps };
+             const logits = try graph.forward(&ops, geometry, &batch, tokens);
+             off = 0;
+             for (items) |item| {
+                 const slot = try e.own(item.state);
+                 const row = off + item.tokens.len - 1;
+                 try e.backend.copy(slot.last, 0, logits.buffer, logits.offset + row * e.c.vocab * 2, e.plan.last_logits);
+-                if (ops.tapped) |t| {
++                if (if (e.tap_residual) ops.hidden else ops.tapped) |t| {
+                     const n = item.tokens.len;
+                     if (n > e.o.window) return error.Qwen4TapShape;
+                     try e.backend.copy(slot.taps.?, 0, t.buffer, t.offset + off * t.width * 2, n * t.width * 2);
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index 7aaf67a6..ee823664 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -24,6 +24,9 @@ pub fn Ops(comptime G: type) type {
+         taps: []const u32 = &.{},
+         tapped: ?Tensor = null,
+         boundary: ?graph.Boundary = null,
++        /// A draft head's pass: its fused rows stand for the embedding, and it heads every row, the last or none.
++        fused: ?Tensor = null,
++        heads: enum { all, last, none } = .all,
+         boundary_layer: usize = 0,
+         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
+             const sink = o.trace orelse return;
+@@ -47,6 +50,12 @@ pub fn Ops(comptime G: type) type {
+             return y;
+         }
+         pub fn embed(o: *Self, tokens: []const u32, hidden: usize, streams: usize) !Tensor {
++            if (o.fused) |h| {
++                if (h.rows != tokens.len or h.width != hidden * streams) return error.Qwen4HcGeometry;
++                o.hidden = h;
++                o.layer_mark = o.scratch.used;
++                return h;
++            }
+             const h = try o.take(tokens.len, hidden * streams);
+             // Every row and stream is staged on the host and written once.
+             const staged = try o.host.alloc(u16, tokens.len * streams * hidden);
+@@ -266,7 +275,9 @@ pub fn Ops(comptime G: type) type {
+                 try w.policy.step(tail, token, ids);
+                 for (ids, 0..) |id, j| {
+                     const row = staged[r * c.ple_dim + j * width ..][0..width];
+-                    if (w.per_head) {
++                    if (w.shard_rows != 0) {
++                        try o.model.weights.lookup(try std.fmt.bufPrint(&name, "{s}.shards.{d}", .{ w.table, id / w.shard_rows }), id % w.shard_rows, row, o.problem);
++                    } else if (w.per_head) {
+                         try o.model.weights.lookup(try std.fmt.bufPrint(&name, "{s}.{d}", .{ w.table, j }), id - w.policy.offsets[j], row, o.problem);
+                     } else try o.model.weights.lookup(w.table, id, row, o.problem);
+                 }
+@@ -274,6 +285,8 @@ pub fn Ops(comptime G: type) type {
+             try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(staged));
+         }
+         pub fn head(o: *Self, x: Tensor) !Tensor {
++            if (o.heads == .none) return x;
++            if (o.heads == .last) return o.project(o.model.head, try x.subRows(x.rows - 1, 1));
+             const y = try o.project(o.model.head, x);
+             try o.note(null, "", "head", y);
+             return y;
+diff --git a/zig/src/families/qwen4/head.zig b/zig/src/families/qwen4/head.zig
+new file mode 100644
+index 00000000..5fe46d9f
+--- /dev/null
++++ b/zig/src/families/qwen4/head.zig
+@@ -0,0 +1,160 @@
++//! The checkpoint's stored draft head: fused residual streams and next tokens through one indexed, routed layer.
++const std = @import("std");
++const cfg = @import("config.zig");
++const shared = @import("hybrid_graph");
++pub fn Head(comptime E: type) type {
++    const G = E.Gpu;
++    const B = G.Storage;
++    const Model = @import("model.zig").Model(B);
++    const State = @import("state.zig").State(B);
++    const Batch = @import("batch_state.zig").Batch(State);
++    const Ops = @import("gpu_ops.zig").Ops(G);
++    return struct {
++        const Self = @This();
++        a: std.mem.Allocator,
++        e: *E,
++        /// The engine's config as one indexed layer: the head's own state layout.
++        c: cfg.Config,
++        layers: [1]Model.Layer,
++        model: Model,
++        mtp: Model.Mtp,
++        states: []State,
++        /// Each stream's newest residual row after the head's layer, the next chained draft's input.
++        carry: []B.Buffer,
++        logits: B.Buffer,
++        opened: usize = 0,
++        pub fn open(a: std.mem.Allocator, e: *E) !*Self {
++            const mtp = e.model.mtp orelse return error.Qwen4NoDraftHead;
++            const h = try a.create(Self);
++            errdefer a.destroy(h);
++            h.* = .{ .a = a, .e = e, .c = e.c, .layers = .{mtp.layer}, .model = e.model, .mtp = mtp, .states = undefined, .carry = undefined, .logits = undefined };
++            h.c.layers = 1;
++            h.c.kinds[0] = .indexed_attention;
++            h.c.ple = @splat(false);
++            h.c.ple_count = 0;
++            h.model.layers = &h.layers;
++            h.model.readout = mtp.readout;
++            h.logits = try e.backend.allocate(e.c.vocab * 2);
++            errdefer e.backend.release(h.logits);
++            h.states = try a.alloc(State, e.slots.len);
++            errdefer a.free(h.states);
++            h.carry = try a.alloc(B.Buffer, e.slots.len);
++            errdefer a.free(h.carry);
++            errdefer for (0..h.opened) |i| {
++                h.states[i].deinitDrained();
++                e.backend.release(h.carry[i]);
++            };
++            for (h.states, h.carry) |*state, *carry| {
++                state.* = try State.open(a, e.backend, &h.c, e.o.capacity, e.o.window, std.math.maxInt(u64));
++                carry.* = e.backend.allocate(e.c.wide() * 2) catch |err| {
++                    state.deinitDrained();
++                    return err;
++                };
++                h.opened += 1;
++            }
++            for (h.states) |*state| try state.reset();
++            return h;
++        }
++        /// The owner has drained the engine's queue.
++        pub fn close(h: *Self) void {
++            for (h.states, h.carry) |*state, carry| {
++                state.deinitDrained();
++                h.e.backend.release(carry);
++            }
++            h.e.backend.release(h.logits);
++            h.a.free(h.states);
++            h.a.free(h.carry);
++            h.a.destroy(h);
++        }
++        /// Device bytes a stream's head state holds.
++        pub fn streamBytes(h: *const Self) usize {
++            return h.states[0].bytes + h.e.c.wide() * 2;
++        }
++        pub fn reset(h: *Self, slot: usize) !void {
++            try h.states[slot].reset();
++        }
++        /// Rows of (residual, next token) appended to the stream's head history. `hidden`: the rows' residual
++        /// streams as host BF16, or null for the one row the last pass carried. With `want` the last row's
++        /// largest logit's token is returned: the draft after its next token.
++        pub fn pass(h: *Self, slot: usize, hidden: ?[]const u8, tokens: []const u32, want: bool, p: *cfg.Problem) !?u32 {
++            const e = h.e;
++            const c = &e.c;
++            const n = tokens.len;
++            const wide = c.wide();
++            if (!e.healthy()) return error.Qwen4EngineFailed;
++            if (n == 0 or n > e.o.window or n * c.streams > 128) return error.Qwen4DraftShape;
++            if (hidden) |bytes| {
++                if (bytes.len != n * wide * 2) return error.Qwen4DraftShape;
++            } else if (n != 1) return error.Qwen4DraftShape;
++            const state = &h.states[slot];
++            try state.canBegin(n);
++            e.gpu.begin() catch |err| {
++                e.fail();
++                return err;
++            };
++            errdefer {
++                e.fail();
++                state.poison();
++                e.gpu.discard();
++            }
++            try e.scratch.rewind(0);
++            var ops: Ops = .{ .gpu = &e.gpu, .model = &h.model, .scratch = &e.scratch, .host = e.a, .problem = p, .heads = if (want) .last else .none };
++            const embedded = try e.scratch.take(n, c.hidden, .bf16);
++            {
++                const staged = try e.a.alloc(u16, n * c.hidden);
++                defer e.a.free(staged);
++                for (tokens, 0..) |token, r| try e.weights.lookup(e.model.embedding, token, staged[r * c.hidden ..][0..c.hidden], p);
++                try e.backend.write(embedded.buffer, embedded.offset, std.mem.sliceAsBytes(staged));
++            }
++            const token_normed = try e.scratch.take(n, c.hidden, .bf16);
++            try e.gpu.rowsRms(h.mtp.norm_embedding, embedded, token_normed);
++            const token_part = try ops.project(h.mtp.fc_embedding, token_normed);
++            const residual = try e.scratch.take(n, wide, .bf16);
++            if (hidden) |bytes| try e.backend.write(residual.buffer, residual.offset, bytes) else try e.backend.copy(residual.buffer, residual.offset, h.carry[slot], 0, wide * 2);
++            const normed = try e.scratch.take(n, wide, .bf16);
++            try e.gpu.rowsRms(h.mtp.norm_hidden, residual, normed);
++            // fc_hidden reads each stream as a row of its own.
++            var streams = normed;
++            streams.rows = n * c.streams;
++            streams.width = c.hidden;
++            const stream_part = try ops.project(h.mtp.fc_hidden, streams);
++            const fused = try e.scratch.take(n, wide, .bf16);
++            try e.gpu.fuse(token_part, stream_part, fused);
++            ops.fused = fused;
++            const graph_layers = [_]shared.Layer{.{ .kind = .indexed_attention, .ple = false, .feed_forward = .routed }};
++            const geometry: shared.Geometry = .{ .hidden = c.hidden, .streams = c.streams, .lowrank = c.lowrank, .vocab = c.vocab, .intermediate = 0, .eps = c.eps, .layers = &graph_layers };
++            var batch: Batch = .{ .items = &.{.{ .state = state, .tokens = tokens }} };
++            try batch.begin();
++            const out = try shared.forward(&ops, geometry, &batch, tokens);
++            const last = ops.hidden.?;
++            try e.backend.copy(h.carry[slot], 0, last.buffer, last.offset + (n - 1) * wide * 2, wide * 2);
++            if (want) try e.backend.copy(h.logits, 0, out.buffer, out.offset, c.vocab * 2);
++            try e.gpu.submit();
++            try state.keep(n);
++            e.backend.drain() catch |err| {
++                e.fail();
++                return err;
++            };
++            if (!want) return null;
++            if (comptime G.kind != .metal) return error.Qwen4NoDraftHead;
++            const row = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(h.logits.contents()[0 .. c.vocab * 2])));
++            var best: u32 = 0;
++            var top = -std.math.inf(f32);
++            for (row, 0..) |bits, id| {
++                const v: f32 = @bitCast(@as(u32, bits) << 16);
++                if (v > top) {
++                    top = v;
++                    best = @intCast(id);
++                }
++            }
++            return best;
++        }
++        /// Drop the newest `count` rows: the chained drafts a new round replaces with verified rows.
++        pub fn rewind(h: *Self, slot: usize, count: usize) !void {
++            try h.states[slot].rewind(count);
++        }
++        pub fn position(h: *const Self, slot: usize) usize {
++            return h.states[slot].pos;
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index ff740487..a5c65a99 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -50,7 +50,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                 return err;
+             };
+             if (start < slot.tap_start or count > slot.tap_rows or start - slot.tap_start > slot.tap_rows - count) return error.Qwen4StaleTaps;
+-            const row = l.e.taps.len * l.e.c.hidden * 2;
++            const row = l.e.tapBytes();
+             return .{ .buffer = @intFromPtr(slot.taps.?.contents()), .offset = (start - slot.tap_start) * row, .rows = count, .row_bytes = @intCast(row), .space = .host, .dtype = .bf16 };
+         }
+         fn self(p: *anyopaque) *Self {
+@@ -126,6 +126,11 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                 break;
+             };
+             var problem: cfg.Problem = .{};
++            // A prompt window may take a backend's wide-row kernels; every later forward is a decode round's.
++            if (comptime @hasField(E.Gpu, "prompt")) l.e.gpu.prompt = true;
++            defer if (comptime @hasField(E.Gpu, "prompt")) {
++                l.e.gpu.prompt = false;
++            };
+             try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end] }}, E.NoDraw{}, &problem);
+             try l.e.keep(lane.slot.?, end - lane.filled);
+             l.e.backend.drain() catch |err| {
+diff --git a/zig/src/families/qwen4/metal_affine6.zig b/zig/src/families/qwen4/metal_affine6.zig
+deleted file mode 100644
+index c3b5348b..00000000
+--- a/zig/src/families/qwen4/metal_affine6.zig
++++ /dev/null
+@@ -1,67 +0,0 @@
+-//! MLX 6-bit affine projections on Metal: 16-code chunks a lane, written at a caller's row stride and column.
+-const std = @import("std");
+-const wo = @import("core").weight_only;
+-pub const header = @embedFile("../../../kernels/metal/core/affine6.h");
+-pub const marker = "// TF_AFFINE6_HEADER";
+-pub const Params = extern struct { rows: c_int, n: c_int, k: c_int, x_stride: c_int, out_stride: c_int, out_offset: c_int, scale_kind: c_int, group_shift: c_int };
+-pub fn source(a: std.mem.Allocator) ![]u8 {
+-    const wrapper = @embedFile("../../../kernels/metal/core/affine6_rows.metal");
+-    if (std.mem.count(u8, wrapper, marker) != 1) return error.Qwen4Affine6Source;
+-    return std.mem.replaceOwned(u8, a, wrapper, marker, header);
+-}
+-/// True for a stored projection these kernels read: 6-bit codes in whole 16-code chunks under 32/64/128 groups.
+-pub fn serves(p: wo.Params) bool {
+-    return p.format == .mlx6 and @mod(p.k, 64) == 0 and (p.group == 32 or p.group == 64 or p.group == 128);
+-}
+-pub fn groupShift(p: wo.Params) c_int {
+-    return @intCast(std.math.log2_int(u32, @intCast(p.group)));
+-}
+-pub fn Kernels(comptime metal: type) type {
+-    return struct {
+-        const Self = @This();
+-        pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
+-        device: metal.Device,
+-        pipe: metal.Pipeline,
+-        pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
+-            const text = try source(a);
+-            defer a.free(text);
+-            const lib = try metal.Library.fromSource(device, text, metal.CompileOptions.mlx());
+-            defer lib.deinit();
+-            const pipe = try metal.Pipeline.init(device, lib, "tf_affine6_rows", false);
+-            errdefer pipe.deinit();
+-            if (pipe.maxThreads() < 128 or pipe.simdWidth() != 32) return error.Qwen4Affine6Threads;
+-            return .{ .device = device, .pipe = pipe };
+-        }
+-        /// The owner drains its queue before releasing a pipeline referenced by earlier encoders.
+-        pub fn deinit(k: *Self) void {
+-            k.pipe.deinit();
+-            k.* = undefined;
+-        }
+-        fn need(v: View, bytes: usize, alignment: usize) !void {
+-            if (v.offset > v.buffer.length() or v.len > v.buffer.length() - v.offset or v.len < bytes or v.offset % alignment != 0) return error.Qwen4Affine6Buffer;
+-        }
+-        /// `stored`: one output row count and input width; x rows are `x_stride` apart, outputs land at
+-        /// `out[row * out_stride + out_offset + col]`.
+-        pub fn encode(k: *const Self, e: metal.ComputeEncoder, stored: wo.Params, rows: usize, x: View, x_stride: usize, w: View, s: View, b: View, out: View, out_stride: usize, out_offset: usize) !void {
+-            if (e.deviceId() != k.device.id) return error.Qwen4Affine6Context;
+-            if (!serves(stored) or rows == 0 or rows > 128) return error.Qwen4Affine6Shape;
+-            const n: usize = @intCast(stored.n);
+-            const width: usize = @intCast(stored.k);
+-            if (x_stride < width or out_offset > out_stride or n > out_stride - out_offset) return error.Qwen4Affine6Shape;
+-            var one = stored;
+-            one.rows = 1;
+-            const sizes = try wo.validate(one);
+-            try need(x, ((rows - 1) * x_stride + width) * 2, 2);
+-            try need(w, sizes.weight, 4);
+-            try need(s, sizes.scales, if (stored.scale_kind == .f32) 4 else 2);
+-            try need(b, sizes.biases, if (stored.scale_kind == .f32) 4 else 2);
+-            try need(out, ((rows - 1) * out_stride + out_offset + n) * 2, 2);
+-            const p: Params = .{ .rows = @intCast(rows), .n = stored.n, .k = stored.k, .x_stride = @intCast(x_stride), .out_stride = @intCast(out_stride), .out_offset = @intCast(out_offset), .scale_kind = @backingInt(stored.scale_kind), .group_shift = groupShift(stored) };
+-            e.setPipeline(k.pipe);
+-            for ([_]View{ x, w, s, b, out }, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
+-            e.setBytes(std.mem.asBytes(&p), 5);
+-            e.dispatchGroups(metal.Size.of((n + 3) / 4, rows, 1), metal.Size.of(128, 1, 1));
+-            e.barrier();
+-        }
+-    };
+-}
+diff --git a/zig/src/families/qwen4/metal_chunks.zig b/zig/src/families/qwen4/metal_chunks.zig
+new file mode 100644
+index 00000000..440a6f48
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_chunks.zig
+@@ -0,0 +1,114 @@
++//! MLX 4-, 6- and 8-bit affine projections on Metal: 16-code chunks a lane, written at a caller's row stride and column.
++const std = @import("std");
++const wo = @import("core").weight_only;
++pub const header = @embedFile("../../../kernels/metal/core/affine_chunks.h");
++pub const marker = "// TF_AFFINE_CHUNKS_HEADER";
++pub const Params = extern struct { rows: c_int, n: c_int, k: c_int, x_stride: c_int, out_stride: c_int, out_offset: c_int, scale_kind: c_int, group_shift: c_int, bits: c_int, lanes: c_int = 32, reserved1: c_int = 0, reserved2: c_int = 0 };
++pub const widths = [_]u8{ 4, 6, 8 };
++/// `prelude ++ body` compiled once a code width: TF_BITS and each of `kernels` renamed with the width's suffix.
++pub fn specialize(a: std.mem.Allocator, prelude: []const u8, body: []const u8, kernels: []const []const u8) ![]u8 {
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const mem = arena.allocator();
++    var parts: std.ArrayList([]const u8) = .empty;
++    try parts.append(mem, prelude);
++    for (widths) |width| {
++        try parts.append(mem, try std.fmt.allocPrint(mem, "\n#define TF_BITS {d}\n", .{width}));
++        for (kernels) |name| try parts.append(mem, try std.fmt.allocPrint(mem, "#define {s} {s}_{d}\n", .{ name, name, width }));
++        try parts.append(mem, body);
++        try parts.append(mem, "\n#undef TF_BITS\n");
++        for (kernels) |name| try parts.append(mem, try std.fmt.allocPrint(mem, "#undef {s}\n", .{name}));
++    }
++    return std.mem.concat(a, u8, parts.items);
++}
++pub fn index(p: wo.Params) usize {
++    return switch (p.format) {
++        .mlx4 => 0,
++        .mlx8 => 2,
++        else => 1,
++    };
++}
++pub fn source(a: std.mem.Allocator) ![]u8 {
++    const wrapper = @embedFile("../../../kernels/metal/core/affine_chunk_rows.metal");
++    if (std.mem.count(u8, wrapper, marker) != 1) return error.Qwen4ChunksSource;
++    const at = std.mem.indexOf(u8, wrapper, marker).?;
++    const prelude = try std.mem.concat(a, u8, &.{ wrapper[0..at], header });
++    defer a.free(prelude);
++    return specialize(a, prelude, wrapper[at + marker.len ..], &.{ "tf_affine_chunk_rows", "tf_affine_chunk_wide" });
++}
++/// True for a stored projection these kernels read: affine codes in whole 16-code chunks under 32/64/128 groups.
++pub fn serves(p: wo.Params) bool {
++    return (p.format == .mlx4 or p.format == .mlx6 or p.format == .mlx8) and @mod(p.k, 64) == 0 and (p.group == 32 or p.group == 64 or p.group == 128);
++}
++pub fn bits(p: wo.Params) c_int {
++    return switch (p.format) {
++        .mlx4 => 4,
++        .mlx8 => 8,
++        else => 6,
++    };
++}
++pub fn groupShift(p: wo.Params) c_int {
++    return @intCast(std.math.log2_int(u32, @intCast(p.group)));
++}
++pub fn Kernels(comptime metal: type) type {
++    return struct {
++        const Self = @This();
++        pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
++        device: metal.Device,
++        pipes: [2 * widths.len]metal.Pipeline = undefined,
++        count: usize = 0,
++        pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
++            const text = try source(a);
++            defer a.free(text);
++            const lib = try metal.Library.fromSource(device, text, metal.CompileOptions.mlx());
++            defer lib.deinit();
++            var out: Self = .{ .device = device };
++            errdefer out.deinit();
++            for ([_][]const u8{ "tf_affine_chunk_rows", "tf_affine_chunk_wide" }) |kernel| for (widths) |width| {
++                var name: [64]u8 = undefined;
++                const pipe = try metal.Pipeline.init(device, lib, try std.fmt.bufPrint(&name, "{s}_{d}", .{ kernel, width }), false);
++                out.pipes[out.count] = pipe;
++                out.count += 1;
++                if (pipe.maxThreads() < 128 or pipe.simdWidth() != 32) return error.Qwen4ChunksThreads;
++            };
++            return out;
++        }
++        /// The owner drains its queue before releasing a pipeline referenced by earlier encoders.
++        pub fn deinit(k: *Self) void {
++            for (k.pipes[0..k.count]) |pipe| pipe.deinit();
++            k.* = undefined;
++        }
++        fn need(v: View, bytes: usize, alignment: usize) !void {
++            if (v.offset > v.buffer.length() or v.len > v.buffer.length() - v.offset or v.len < bytes or v.offset % alignment != 0) return error.Qwen4ChunksBuffer;
++        }
++        /// `stored`: one output row count and input width; x rows are `x_stride` apart, outputs land at
++        /// `out[row * out_stride + out_offset + col]`.
++        pub fn encode(k: *const Self, e: metal.ComputeEncoder, stored: wo.Params, rows: usize, x: View, x_stride: usize, w: View, s: View, b: View, out: View, out_stride: usize, out_offset: usize) !void {
++            if (e.deviceId() != k.device.id) return error.Qwen4ChunksContext;
++            if (!serves(stored) or rows == 0 or rows > 128) return error.Qwen4ChunksShape;
++            const n: usize = @intCast(stored.n);
++            const width: usize = @intCast(stored.k);
++            if (x_stride < width or out_offset > out_stride or n > out_stride - out_offset) return error.Qwen4ChunksShape;
++            var one = stored;
++            one.rows = 1;
++            const sizes = try wo.validate(one);
++            try need(x, ((rows - 1) * x_stride + width) * 2, 2);
++            try need(w, sizes.weight, 4);
++            try need(s, sizes.scales, if (stored.scale_kind == .f32) 4 else 2);
++            try need(b, sizes.biases, if (stored.scale_kind == .f32) 4 else 2);
++            try need(out, ((rows - 1) * out_stride + out_offset + n) * 2, 2);
++            const p: Params = .{ .rows = @intCast(rows), .n = stored.n, .k = stored.k, .x_stride = @intCast(x_stride), .out_stride = @intCast(out_stride), .out_offset = @intCast(out_offset), .scale_kind = @backingInt(stored.scale_kind), .group_shift = groupShift(stored), .bits = bits(stored) };
++            // A wide input takes one output a group with a lane a chunk (at most 1024 lanes); others four outputs.
++            const wide_from: usize = 8192;
++            const lanes: usize = @min(1024, width / 16);
++            const wide = width >= wide_from and lanes % 32 == 0 and k.pipes[widths.len + index(stored)].maxThreads() >= lanes;
++            var q = p;
++            if (wide) q.lanes = @intCast(lanes);
++            e.setPipeline(k.pipes[if (wide) widths.len + index(stored) else index(stored)]);
++            for ([_]View{ x, w, s, b, out }, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
++            e.setBytes(std.mem.asBytes(&q), 5);
++            if (wide) e.dispatchGroups(metal.Size.of(n, rows, 1), metal.Size.of(lanes, 1, 1)) else e.dispatchGroups(metal.Size.of((n + 3) / 4, rows, 1), metal.Size.of(128, 1, 1));
++            e.barrier();
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index 5c7d2205..8a2c17cf 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -15,8 +15,10 @@ pub fn Gpu(comptime M: type) type {
+     const Attention = @import("metal_attention.zig").Kernels(M);
+     const Ple = @import("metal_ple.zig").Kernels(M);
+     const Routed = @import("metal_routed.zig").Kernels(M);
+-    const affine6 = @import("metal_affine6.zig");
+-    const Affine6 = affine6.Kernels(M);
++    const chunks = @import("metal_chunks.zig");
++    const Chunks = chunks.Kernels(M);
++    const lanes_ = @import("metal_lanes.zig");
++    const Lanes = lanes_.Lanes(M);
+     return struct {
+         const Self = @This();
+         pub const Storage = B;
+@@ -32,8 +34,14 @@ pub fn Gpu(comptime M: type) type {
+         attention: ?Attention = null,
+         lexical: ?Ple = null,
+         experts: ?Routed = null,
+-        chunked: ?Affine6 = null,
++        chunked: ?Chunks = null,
++        lanes: ?Lanes = null,
++        /// Set for a prompt pass: its windows take the lane kernels. Kept prompt states come from prompt passes only,
++        /// so a resumed prompt reads the same arithmetic as a fresh one.
++        prompt: bool = false,
+         mean: ?M.Pipeline = null,
++        rms: ?M.Pipeline = null,
++        fused: ?M.Pipeline = null,
+         rope: ?M.Buffer = null,
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, rounding: core.hc_pointwise.Rounding) !Self {
+@@ -73,18 +81,29 @@ pub fn Gpu(comptime M: type) type {
+             }
+             if (c.ple_count > 0) out.lexical = try Ple.load(a, b.device, c);
+             if (c.experts > 0) out.experts = try Routed.load(a, b.device);
+-            if (c.quant.default.format == .mlx6) out.chunked = try Affine6.load(a, b.device);
++            if (c.quant.mode == .mlx) out.chunked = try Chunks.load(a, b.device);
++            if (b.device.tensorUnits()) out.lanes = .{ .a = a, .device = b.device };
+             {
+                 const lib = try M.Library.fromSource(b.device, @embedFile("../../../kernels/metal/core/stream_mean.metal"), M.CompileOptions.mlx());
+                 defer lib.deinit();
+                 out.mean = try M.Pipeline.init(b.device, lib, "tf_stream_mean", false);
+             }
++            if (c.mtp_layers > 0 and c.experts > 0) {
++                const lib = try M.Library.fromSource(b.device, @embedFile("../../../kernels/metal/core/draft_fuse.metal"), M.CompileOptions.mlx());
++                defer lib.deinit();
++                out.rms = try M.Pipeline.init(b.device, lib, "tf_rows_rms", false);
++                out.fused = try M.Pipeline.init(b.device, lib, "tf_draft_fuse", false);
++                if (out.rms.?.maxThreads() < 256 or out.rms.?.simdWidth() != 32) return error.Qwen4DraftThreads;
++            }
+             return out;
+         }
+         fn drop(g: *Self) void {
+             inline for (.{ "chunked", "experts", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+             if (g.rope) |b| g.backend.release(b);
+             if (g.mean) |p| p.deinit();
++            if (g.lanes) |*l| l.deinit();
++            if (g.rms) |p| p.deinit();
++            if (g.fused) |p| p.deinit();
+             g.* = undefined;
+         }
+         pub fn close(g: *Self) !void {
+@@ -112,14 +131,56 @@ pub fn Gpu(comptime M: type) type {
+         fn raw(comptime V: type, b: M.Buffer) V {
+             return .{ .buffer = b, .len = b.length() };
+         }
++        /// Every whole affine matrix the lane kernels take gets its lane copy; the stored buffers stay for the rest.
++        pub fn adopt(a: std.mem.Allocator, b: *B, weights: anytype) !void {
++            if (!b.device.tensorUnits()) return;
++            var jobs: std.ArrayList(core.lane_projection.Order) = .empty;
++            defer jobs.deinit(a);
++            var it = weights.matrices.valueIterator();
++            while (it.next()) |m| {
++                if (!lanes_.serves(m.params, m.first)) continue;
++                const ref = try Lanes.pack(a, b.device, m.params, m.weight, m.scales, m.biases, &jobs);
++                try weights.allocations.append(a, ref.w);
++                try weights.allocations.append(a, ref.sb);
++                m.lane = .{ .w = ref.w, .sb = ref.sb };
++            }
++            try Lanes.order(b.device, jobs.items);
++        }
+         pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
+             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+-            if (g.chunked != null and affine6.serves(w.params)) return g.projectInto(w, x, y, 0);
++            if ((g.prompt and g.lanes != null and w.lane != null) or (g.chunked != null and chunks.serves(w.params))) return g.projectInto(w, x, y, 0);
+             var p = w.params;
+             p.rows = @intCast(x.rows);
+             const at = w.offsets();
+             try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), from(Projection.View, w.weight, at[0]), from(Projection.View, w.scales, at[1]), from(Projection.View, w.biases, at[2]), try view(Projection.View, y));
+         }
++        /// y = RMS-normed x under the prepared scale `n`, over each whole row.
++        pub fn rowsRms(g: *Self, n: Model.Norm, x: Tensor, y: Tensor) !void {
++            if (!n.prepared or x.kind != .bf16 or y.kind != .bf16 or x.rows != y.rows or x.width != y.width or n.buffer.length() < x.width * 4) return error.Qwen4DraftShape;
++            const p = extern struct { rows: u32, width: u32, eps: f32 }{ .rows = @intCast(x.rows), .width = @intCast(x.width), .eps = g.c.eps };
++            const e = try g.encoder();
++            e.setPipeline(g.rms orelse return error.Qwen4NoDraftHead);
++            e.setBuffer(x.buffer, x.offset, 0);
++            e.setBuffer(n.buffer, 0, 1);
++            e.setBuffer(y.buffer, y.offset, 2);
++            e.setBytes(std.mem.asBytes(&p), 3);
++            e.dispatchGroups(M.Size.of(x.rows, 1, 1), M.Size.of(256, 1, 1));
++            e.barrier();
++        }
++        /// out[row, stream] = token[row] + streams[row, stream]: the draft head's fused input.
++        pub fn fuse(g: *Self, token: Tensor, streams: Tensor, out: Tensor) !void {
++            const c = g.c;
++            if (token.width != c.hidden or token.rows != out.rows or streams.rows * streams.width != out.rows * c.wide() or out.width != c.wide()) return error.Qwen4DraftShape;
++            const p = extern struct { rows: u32, hidden: u32, streams: u32 }{ .rows = @intCast(out.rows), .hidden = @intCast(c.hidden), .streams = @intCast(c.streams) };
++            const e = try g.encoder();
++            e.setPipeline(g.fused orelse return error.Qwen4NoDraftHead);
++            e.setBuffer(token.buffer, token.offset, 0);
++            e.setBuffer(streams.buffer, streams.offset, 1);
++            e.setBuffer(out.buffer, out.offset, 2);
++            e.setBytes(std.mem.asBytes(&p), 3);
++            e.dispatchThreads(M.Size.of(c.wide(), out.rows, 1), M.Size.of(256, 1, 1));
++            e.barrier();
++        }
+         /// out[row, column ..][0..hidden] = x's row, or the mean of its streams when x is the wide residual.
+         pub fn tap(g: *Self, x: Tensor, out: Tensor, column: usize) !void {
+             const c = g.c;
+@@ -135,13 +196,15 @@ pub fn Gpu(comptime M: type) type {
+         }
+         /// True when `projectInto` can write this projection straight into a wider row.
+         pub fn projectsInto(g: *const Self, w: Model.Matrix) bool {
+-            return g.chunked != null and affine6.serves(w.params);
++            return (g.prompt and g.lanes != null and w.lane != null) or (g.chunked != null and chunks.serves(w.params));
+         }
+         /// y[row, column ..][0..n] = W x[row]: a projection written inside a wider tensor's rows, with no copy.
+         pub fn projectInto(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor, column: usize) !void {
+             if (y.rows != x.rows or x.kind != .bf16 or y.kind != .bf16) return error.Qwen4ProjectionShape;
++            if (g.prompt) if (w.lane) |ref| if (g.lanes) |*l|
++                return l.encode(try g.encoder(), w.params, .{ .w = ref.w, .sb = ref.sb }, x.rows, .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = y.buffer, .offset = y.offset }, y.width, column);
+             const at = w.offsets();
+-            try g.chunked.?.encode(try g.encoder(), w.params, x.rows, try view(Affine6.View, x), x.width, from(Affine6.View, w.weight, at[0]), from(Affine6.View, w.scales, at[1]), from(Affine6.View, w.biases, at[2]), try view(Affine6.View, y), y.width, column);
++            try g.chunked.?.encode(try g.encoder(), w.params, x.rows, try view(Chunks.View, x), x.width, from(Chunks.View, w.weight, at[0]), from(Chunks.View, w.scales, at[1]), from(Chunks.View, w.biases, at[2]), try view(Chunks.View, y), y.width, column);
+         }
+         /// A stored buffer from a row's byte offset to its end; the dummy of an unused table stays whole.
+         fn from(comptime V: type, b: M.Buffer, offset: usize) V {
+diff --git a/zig/src/families/qwen4/metal_lanes.zig b/zig/src/families/qwen4/metal_lanes.zig
+new file mode 100644
+index 00000000..e5113d7a
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_lanes.zig
+@@ -0,0 +1,85 @@
++//! Prompt-pass affine projections on the core lane kernels (tensor units): weights repacked once at load, a window's
++//! rows in one read of them. Decode rows keep the chunk kernels, whose one-row cost is lower.
++const std = @import("std");
++const wo = @import("core").weight_only;
++const lane = @import("core").lane_projection;
++/// A stored projection's lane copy: reg-layout words and its scale/bias pairs.
++pub fn Ref(comptime Buffer: type) type {
++    return struct { w: Buffer, sb: Buffer };
++}
++/// The K split a lane pipeline is compiled with: fixed by shape, never by row count.
++pub fn split(n: usize, k: usize) usize {
++    var slices: usize = 1;
++    while (slices < 8 and (n + 31) / 32 * slices < 1024 and k / 64 / (2 * slices) >= 8) slices *= 2;
++    return slices;
++}
++fn bitsOf(p: wo.Params) ?u8 {
++    return switch (p.format) {
++        .mlx4 => 4,
++        .mlx6 => 6,
++        .mlx8 => 8,
++        else => null,
++    };
++}
++/// True for a whole stored matrix the lane kernels take: 4-, 6- or 8-bit codes under 64-code groups, BF16 scales,
++/// outputs in whole 32-column tiles. Stacked experts keep their own kernels.
++pub fn serves(p: wo.Params, first: usize) bool {
++    const n: usize = @intCast(p.n);
++    const k: usize = @intCast(p.k);
++    return first == 0 and bitsOf(p) != null and p.group == 64 and p.scale_kind == .bf16 and n % 32 == 0 and k % 64 == 0 and n <= 1 << 18 and n * k <= 1 << 30;
++}
++fn layout(p: wo.Params, y_stride: usize) lane.Layout {
++    const n: usize = @intCast(p.n);
++    const k: usize = @intCast(p.k);
++    return .{ .n = n, .k = k, .format = .{ .bits = bitsOf(p).?, .group = 64 }, .sk = split(n, k), .precompute_sums = true, .reg = true, .rows = lane.reg_rows, .y_stride = y_stride, .inline_sums = true };
++}
++pub fn Lanes(comptime metal: type) type {
++    return struct {
++        const Self = @This();
++        const Key = struct { n: usize, k: usize, bits: u8, y_stride: usize };
++        pub const View = struct { buffer: metal.Buffer, offset: usize = 0 };
++        a: std.mem.Allocator,
++        device: metal.Device,
++        cache: std.AutoHashMapUnmanaged(Key, lane.Projection) = .empty,
++        /// The owner drains its queue before releasing pipelines referenced by earlier encoders.
++        pub fn deinit(l: *Self) void {
++            var it = l.cache.valueIterator();
++            while (it.next()) |p| p.deinit();
++            l.cache.deinit(l.a);
++        }
++        fn projection(l: *Self, p: wo.Params, y_stride: usize) !*lane.Projection {
++            const key: Key = .{ .n = @intCast(p.n), .k = @intCast(p.k), .bits = bitsOf(p).?, .y_stride = y_stride };
++            const entry = try l.cache.getOrPut(l.a, key);
++            if (!entry.found_existing) {
++                errdefer _ = l.cache.remove(key);
++                entry.value_ptr.* = try lane.Projection.init(l.a, l.device, layout(p, y_stride));
++            }
++            return entry.value_ptr;
++        }
++        /// y[row * y_stride + column ..][0..n] = W x[row] for `rows` rows, each row's group sums added in the kernel.
++        pub fn encode(l: *Self, e: metal.ComputeEncoder, p: wo.Params, ref: Ref(metal.Buffer), rows: usize, x: View, y: View, y_stride: usize, column: usize) !void {
++            if (rows == 0 or rows > lane.reg_rows) return error.Qwen4LaneRows;
++            const proj = try l.projection(p, y_stride);
++            try proj.encode(e, .{ .buf = x.buffer, .off = x.offset }, .{ .buf = ref.w }, .{ .buf = ref.sb }, .{ .buf = y.buffer, .off = y.offset + column * 2 }, @intCast(rows));
++            e.barrier();
++        }
++        /// The lane copy of a stored matrix read from its device buffers (shared storage); 4- and 6-bit words still
++        /// in tile order join `jobs` for one reg-order pass.
++        pub fn pack(a: std.mem.Allocator, device: metal.Device, p: wo.Params, weight: metal.Buffer, scales: metal.Buffer, biases: metal.Buffer, jobs: *std.ArrayList(lane.Order)) !Ref(metal.Buffer) {
++            const l = layout(p, @intCast(p.n));
++            try l.validate();
++            const options = metal.ResourceOptions.shared | metal.ResourceOptions.untracked;
++            const w = try device.buffer(l.weightWords() * 4, options);
++            errdefer w.deinit();
++            const sb = try device.buffer(l.metadataElements() * 2, options);
++            errdefer sb.deinit();
++            const groups = l.n * (l.k / 64);
++            try lane.pack(l, weight.slice(u32, l.sourceWords()), scales.slice(u16, groups), biases.slice(u16, groups), w.slice(u32, l.weightWords()), sb.slice(u16, l.metadataElements()));
++            if (l.format.bits == 8) try lane.regOrder8(w.slice(u32, l.weightWords()), l.n, l.k) else try jobs.append(a, .{ .w = .{ .buf = w }, .n = l.n, .k = l.k, .bits = l.format.bits });
++            return .{ .w = w, .sb = sb };
++        }
++        pub fn order(device: metal.Device, jobs: []const lane.Order) !void {
++            if (jobs.len > 0) try lane.regOrder(device, jobs);
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/metal_routed.zig b/zig/src/families/qwen4/metal_routed.zig
+index 6072ccdf..0545d6ef 100644
+--- a/zig/src/families/qwen4/metal_routed.zig
++++ b/zig/src/families/qwen4/metal_routed.zig
+@@ -1,17 +1,22 @@
+ //! Routed experts on Metal: stored-format gate/up/down products of the picked experts, with the shared expert.
+ const std = @import("std");
+ const wo = @import("core").weight_only;
+-const affine6 = @import("metal_affine6.zig");
+-pub const names = [_][]const u8{ "tf_routed_logits", "tf_routed_pick", "tf_routed_gate_up", "tf_routed_down", "tf_routed6_gate_up", "tf_routed6_down" };
++const chunks = @import("metal_chunks.zig");
++pub const names = [_][]const u8{ "tf_routed_logits", "tf_routed_pick", "tf_routed_gate_up", "tf_routed_down", "tf_routed_chunk_gate_up_4", "tf_routed_chunk_down_4", "tf_routed_chunk_gate_up_6", "tf_routed_chunk_down_6", "tf_routed_chunk_gate_up_8", "tf_routed_chunk_down_8", "tf_routed_logits_bf16" };
+ pub const Params = extern struct { rows: c_int, experts: c_int, topk: c_int, width: c_int, hidden: c_int, group_shift: c_int = 0, reserved1: c_int = 0, reserved2: c_int = 0 };
+ pub fn source(a: std.mem.Allocator) ![]u8 {
+     const marker = "// TF_WEIGHT_ONLY_HEADER";
+     const wrapper = @embedFile("../../../kernels/metal/core/routed_rows.metal");
+     if (std.mem.count(u8, wrapper, marker) != 1) return error.Qwen4RoutedSource;
+-    if (std.mem.count(u8, wrapper, affine6.marker) != 1) return error.Qwen4RoutedSource;
++    if (std.mem.count(u8, wrapper, chunks.marker) != 1) return error.Qwen4RoutedSource;
+     const text = try std.mem.replaceOwned(u8, a, wrapper, marker, @embedFile("../../../kernels/metal/core/weight_only.h"));
+     defer a.free(text);
+-    return std.mem.replaceOwned(u8, a, text, affine6.marker, affine6.header);
++    const whole = try std.mem.replaceOwned(u8, a, text, chunks.marker, chunks.header);
++    defer a.free(whole);
++    const split = "// TF_CHUNK_KERNELS";
++    if (std.mem.count(u8, whole, split) != 1) return error.Qwen4RoutedSource;
++    const at = std.mem.indexOf(u8, whole, split).?;
++    return chunks.specialize(a, whole[0..at], whole[at..], &.{ "tf_routed_chunk_gate_up", "tf_routed_chunk_down" });
+ }
+ pub fn Kernels(comptime metal: type) type {
+     return struct {
+@@ -94,13 +99,13 @@ pub fn Kernels(comptime metal: type) type {
+             gate.rows = p.rows;
+             down.rows = p.rows;
+             // 6-bit experts take the chunked kernels; every other stored format the weight-only ones.
+-            const fast = affine6.serves(gate) and affine6.serves(down) and gate.group == down.group and down.scale_kind == gate.scale_kind;
++            const fast = chunks.serves(gate) and chunks.serves(down) and gate.group == down.group and down.scale_kind == gate.scale_kind;
+             if (fast) {
+-                p.group_shift = affine6.groupShift(gate);
++                p.group_shift = chunks.groupShift(gate);
+                 for ([_]View{ c.gate.views[0], c.up.views[0], c.down.views[0] }) |v| if (v.offset % 4 != 0) return error.Qwen4RoutedBuffer;
+             }
+             const tg = metal.Size.of(128, 1, 1);
+-            e.setPipeline(k.pipes[0]);
++            e.setPipeline(k.pipes[if (router.format == .bf16) 10 else 0]);
+             bind(e, 0, c.x);
+             for (c.router.views, 1..) |v, i| bind(e, i, v);
+             bind(e, 4, c.logits);
+@@ -112,7 +117,7 @@ pub fn Kernels(comptime metal: type) type {
+             e.setBytes(std.mem.asBytes(&p), 3);
+             e.dispatchThreads(metal.Size.of(32, rows, 1), metal.Size.of(32, 1, 1));
+             e.barrier();
+-            e.setPipeline(k.pipes[if (fast) 4 else 2]);
++            e.setPipeline(k.pipes[if (fast) 4 + 2 * chunks.index(gate) else 2]);
+             bind(e, 0, c.x);
+             bind(e, 1, c.ids);
+             for (c.gate.views, 2..) |v, i| bind(e, i, v);
+@@ -122,7 +127,7 @@ pub fn Kernels(comptime metal: type) type {
+             e.setBytes(std.mem.asBytes(&p), 10);
+             e.dispatchGroups(metal.Size.of((width + 3) / 4, rows * topk, 1), tg);
+             e.barrier();
+-            e.setPipeline(k.pipes[if (fast) 5 else 3]);
++            e.setPipeline(k.pipes[if (fast) 5 + 2 * chunks.index(down) else 3]);
+             for ([_]View{ c.act, c.ids, c.weights }, 0..) |v, i| bind(e, i, v);
+             for (c.down.views, 3..) |v, i| bind(e, i, v);
+             bind(e, 6, c.shared);
+diff --git a/zig/src/families/qwen4/model.zig b/zig/src/families/qwen4/model.zig
+index 187fe515..500900a2 100644
+--- a/zig/src/families/qwen4/model.zig
++++ b/zig/src/families/qwen4/model.zig
+@@ -16,7 +16,10 @@ pub fn Model(comptime B: type) type {
+         pub const Linear = struct { qkv: Matrix, z: Matrix, a: Matrix, b: Matrix, out: Matrix, conv: B.Buffer, conv_bf16: bool, alog: B.Buffer, dt: B.Buffer, norm: Norm };
+         pub const Indexed = struct { q: Matrix, k: Matrix, v: Matrix, out: Matrix, index: Matrix, qn: Norm, kn: Norm, iqn: Norm, ikn: Norm };
+         /// `per_head`: one stored table a hash head, named `{table}.{head}` and indexed without the head's offset.
+-        pub const Ple = struct { key: Matrix, value: Matrix, key_norm: Norm, query_norm: Norm, conv_norm: Norm, conv: B.Buffer, table: []const u8, per_head: bool, policy: ngram.View };
++        /// `shard_rows`: the table as equal row shards `{table}.shards.{id / shard_rows}` (0: one stored table).
++        pub const Ple = struct { key: Matrix, value: Matrix, key_norm: Norm, query_norm: Norm, conv_norm: Norm, conv: B.Buffer, table: []const u8, per_head: bool, shard_rows: usize = 0, policy: ngram.View };
++        /// The checkpoint's draft head: fused inputs, one indexed layer with routed experts, its own mixer.
++        pub const Mtp = struct { layer: Layer, readout: Hc, fc_embedding: Matrix, fc_hidden: Matrix, norm_embedding: Norm, norm_hidden: Norm };
+         pub const Layer = struct { attention: Hc, mlp: Hc, feed: Feed, mixer: union(enum) { linear: Linear, indexed: Indexed }, ple: ?Ple };
+         storage: std.heap.ArenaAllocator,
+         weights: *Weights,
+@@ -25,6 +28,7 @@ pub fn Model(comptime B: type) type {
+         readout: Hc,
+         head: Matrix,
+         embedding: []const u8,
++        mtp: ?Mtp = null,
+         /// Readers and placed allocations outlive this descriptor; closing it frees no borrowed device buffer.
+         pub fn init(a: std.mem.Allocator, w: *Weights, p: *cfg.Problem) !Self {
+             var arena: std.heap.ArenaAllocator = .init(a);
+@@ -55,8 +59,9 @@ pub fn Model(comptime B: type) type {
+             const head = if (c.tie_embeddings) embedding else if (w.reader.namespace == .mlx) "language_model.lm_head" else "lm_head";
+             const readout = try loader.hc(try loader.name("{s}hyper_connection_mixer", .{pre}), false);
+             const output_head = try loader.matrix(head, "", c.vocab, c.hidden);
++            const mtp: ?Mtp = if (c.mtp_layers == 1 and c.experts > 0 and w.reader.header.contains("mtp.fc_hidden.weight")) try loader.mtpHead() else null;
+             // Finish every arena allocation before copying its final ownership state into the result.
+-            return .{ .storage = arena, .weights = w, .c = c, .layers = layers, .readout = readout, .head = output_head, .embedding = embedding };
++            return .{ .storage = arena, .weights = w, .c = c, .layers = layers, .readout = readout, .head = output_head, .embedding = embedding, .mtp = mtp };
+         }
+         pub fn deinit(s: *Self) void {
+             s.storage.deinit();
+@@ -103,6 +108,18 @@ pub fn Model(comptime B: type) type {
+                     .shared_gate = try l.matrix(stem, "shared_expert_gate", 1, c.hidden),
+                 };
+             }
++            fn mtpHead(l: *Loader) !Mtp {
++                const c = l.w.c;
++                const layer = "mtp.layers.0";
++                return .{
++                    .layer = .{ .attention = try l.hc("mtp.layers.0.attn_hyper_connection", true), .mlp = try l.hc("mtp.layers.0.mlp_hyper_connection", true), .feed = .{ .routed = try l.routed(layer) }, .mixer = .{ .indexed = try l.indexed(layer) }, .ple = null },
++                    .readout = try l.hc("mtp.hyper_connection_mixer", false),
++                    .fc_embedding = try l.matrix("mtp", "fc_embedding", c.hidden, c.hidden),
++                    .fc_hidden = try l.matrix("mtp", "fc_hidden", c.hidden, c.hidden),
++                    .norm_embedding = try l.norm("mtp", "pre_fc_norm_embedding.weight", true),
++                    .norm_hidden = try l.norm("mtp", "pre_fc_norm_hidden.weight", true),
++                };
++            }
+             fn hc(l: *Loader, stem: []const u8, inject: bool) !Hc {
+                 const c = l.w.c;
+                 if (l.w.reader.namespace == .lm and inject) {
+@@ -146,6 +163,9 @@ pub fn Model(comptime B: type) type {
+             fn ple(l: *Loader, layer: []const u8, ordinal: usize) !Ple {
+                 const c = l.w.c;
+                 const stem = try l.join(layer, "ple");
++                const table = try l.join(stem, "ple_embedding.ngram_embedding");
++                const sharded = l.w.reader.header.contains(try l.name("{s}.shards.0.weight", .{table}));
++                const total = if (sharded) try ngram.tableRows(c.ngram_vocab, (c.ngram - 1) * c.ngram_heads, ordinal, c.ngram_divisor) else 0;
+                 const policy = try ngram.Policy.init(l.a, c.ngram, c.ngram_heads, c.vocab, c.ple_eos, c.ngram_vocab, c.seed, ordinal);
+                 return .{
+                     .key = try l.matrix(stem, "key_proj", c.wide(), c.ple_dim),
+@@ -154,7 +174,8 @@ pub fn Model(comptime B: type) type {
+                     .query_norm = try l.norm(stem, "norm_query.weight", true),
+                     .conv_norm = try l.norm(stem, "norm_conv.weight", true),
+                     .conv = try l.vector(stem, "conv1d.weight"),
+-                    .table = try l.join(stem, "ple_embedding.ngram_embedding"),
++                    .table = table,
++                    .shard_rows = if (sharded) total / c.ngram_parts else 0,
+                     .per_head = l.w.reader.namespace == .lm,
+                     .policy = policy.view(),
+                 };
+diff --git a/zig/src/families/qwen4/mtp_draft.zig b/zig/src/families/qwen4/mtp_draft.zig
+new file mode 100644
+index 00000000..cb44ebe6
+--- /dev/null
++++ b/zig/src/families/qwen4/mtp_draft.zig
+@@ -0,0 +1,136 @@
++//! The stored draft head as the lane wrapper's drafter: verified rows fold into its history, then it chains drafts.
++const std = @import("std");
++const cfg = @import("config.zig");
++pub const max_depth = 7;
++pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
++    const H = @import("head.zig").Head(E);
++    const dr = L.drafter;
++    return struct {
++        const Self = @This();
++        /// `base`: the position of the head history's first row (a resumed stream starts past zero).
++        const Lane = struct { stream: ?*L.Stream = null, base: u64 = 0, chained: usize = 0, first: ?u32 = null, pending: u32 = 0, held: [max_depth]u32 = undefined, count: usize = 0 };
++        a: std.mem.Allocator,
++        head: *H,
++        adapter: *A,
++        tap: [1]u32,
++        depth: u32,
++        lanes: []Lane,
++        step_ms: f64 = 0,
++        pub fn init(a: std.mem.Allocator, e: *E, adapter: *A, depth: u32) !*Self {
++            if (depth == 0 or depth > max_depth or depth >= e.o.window) return error.Qwen4DraftShape;
++            const d = try a.create(Self);
++            errdefer a.destroy(d);
++            const head = try H.open(a, e);
++            errdefer head.close();
++            const lanes = try a.alloc(Lane, e.slots.len);
++            @memset(lanes, .{});
++            d.* = .{ .a = a, .head = head, .adapter = adapter, .tap = .{@intCast(e.c.layers - 1)}, .depth = depth, .lanes = lanes };
++            try d.warm();
++            return d;
++        }
++        /// The owner has drained the engine's queue.
++        pub fn deinit(d: *Self) void {
++            d.head.close();
++            d.a.free(d.lanes);
++            d.a.destroy(d);
++        }
++        pub fn drafter(d: *Self) dr.Drafter {
++            return .{ .kind = "MTP", .ptr = d, .vtable = &.{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release } };
++        }
++        fn self(ptr: *anyopaque) *Self {
++            return @ptrCast(@alignCast(ptr));
++        }
++        fn taps(ptr: *anyopaque) []const u32 {
++            return &self(ptr).tap;
++        }
++        fn facts(ptr: *anyopaque) dr.Facts {
++            const d = self(ptr);
++            return .{ .depth = d.depth, .step_ms = d.step_ms, .stream_bytes = d.head.streamBytes() };
++        }
++        fn slotOf(d: *Self, s: *L.Stream) !usize {
++            const lane = try d.adapter.find(s);
++            const slot = lane.slot orelse return error.DraftStreamUnknown;
++            return (@intFromPtr(slot) - @intFromPtr(d.head.e.slots.ptr)) / @sizeOf(E.Slot);
++        }
++        fn open(ptr: *anyopaque, s: *L.Stream) !void {
++            const d = self(ptr);
++            const i = try d.slotOf(s);
++            try d.head.reset(i);
++            d.lanes[i] = .{ .stream = s };
++        }
++        /// Kept rows and the token after each: the chained rows of the last round leave, these join the history.
++        fn absorb(ptr: *anyopaque, items: []const dr.Absorb) !void {
++            const d = self(ptr);
++            const e = d.head.e;
++            for (items) |item| {
++                const i = try d.slotOf(item.stream);
++                const lane = &d.lanes[i];
++                const f = item.features;
++                if (f.space != .host or f.dtype != .bf16 or f.ready != .none or f.row_bytes != e.c.wide() * 2 or item.rows != null or f.rows == 0 or item.follow.len != f.rows) return error.BadQwen4Features;
++                try d.head.rewind(i, lane.chained);
++                lane.chained = 0;
++                lane.count = 0;
++                if (d.head.position(i) == 0) lane.base = item.start;
++                if (lane.base + d.head.position(i) != item.start) return error.DraftContextGap;
++                const bytes: [*]const u8 = @ptrFromInt(f.buffer + f.offset);
++                var problem: cfg.Problem = .{};
++                lane.first = try d.head.pass(i, bytes[0 .. @as(usize, f.rows) * f.row_bytes], item.follow, true, &problem);
++                lane.pending = item.follow[item.follow.len - 1];
++            }
++        }
++        /// The first draft is the last absorbed row's; each further one chains on the head's own residual.
++        fn hold(ptr: *anyopaque, items: []const dr.Hold) !void {
++            const d = self(ptr);
++            for (items) |item| {
++                const i = try d.slotOf(item.stream);
++                const lane = &d.lanes[i];
++                if (item.depth == 0 or item.depth > d.depth or item.lanes != null) return error.BadDraftPosition;
++                if (item.position != lane.base + d.head.position(i) + 1 or lane.chained != 0 or item.pending != lane.pending) return error.BadDraftPosition;
++                lane.held[0] = lane.first orelse return error.BadDraftPosition;
++                var problem: cfg.Problem = .{};
++                for (1..item.depth) |k| {
++                    lane.held[k] = (try d.head.pass(i, null, &.{lane.held[k - 1]}, true, &problem)).?;
++                    lane.chained += 1;
++                }
++                lane.count = item.depth;
++            }
++        }
++        fn held(ptr: *anyopaque, streams: []const *L.Stream, out: []const []u32) !void {
++            const d = self(ptr);
++            if (streams.len != out.len) return error.BadDraftStreams;
++            for (streams, out) |s, ids| {
++                const lane = &d.lanes[try d.slotOf(s)];
++                if (ids.len > lane.count) return error.ShortDraftChain;
++                @memcpy(ids, lane.held[0..ids.len]);
++            }
++        }
++        fn release(ptr: *anyopaque, s: *L.Stream) void {
++            const d = self(ptr);
++            for (d.lanes) |*lane| if (lane.stream == s) {
++                lane.* = .{};
++            };
++        }
++        fn now() f64 {
++            var ts: std.c.timespec = undefined;
++            _ = std.c.clock_gettime(.MONOTONIC, &ts);
++            return @as(f64, @floatFromInt(ts.sec)) * 1e3 + @as(f64, @floatFromInt(ts.nsec)) * 1e-6;
++        }
++        /// One more draft's cost: the fastest of three chained passes on a scratch stream.
++        fn warm(d: *Self) !void {
++            const e = d.head.e;
++            const zeros = try d.a.alloc(u8, e.c.wide() * 2);
++            defer d.a.free(zeros);
++            @memset(zeros, 0);
++            var problem: cfg.Problem = .{};
++            _ = try d.head.pass(0, zeros, &.{1}, true, &problem);
++            var best = std.math.inf(f64);
++            for (0..3) |_| {
++                const t0 = now();
++                _ = try d.head.pass(0, null, &.{1}, true, &problem);
++                best = @min(best, now() - t0);
++            }
++            d.step_ms = best;
++            try d.head.reset(0);
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index daba3381..03dbe02e 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -8,7 +8,8 @@ pub fn refusal(o: anytype) ?[]const u8 {
+     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
+     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
+     if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
+-    if (o.mtp_drafts != null or o.mtp_confidence != null) return "Qwen4: --mtp-* need a published draft-head schema";
++    if (o.mtp_confidence != null) return "Qwen4: --mtp-confidence is unsupported; the depth rule prices each draft";
++    if (o.mtp_drafts != null and (std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text"))) return "Qwen4: --mtp-drafts needs a routed checkpoint that stores its draft head";
+     if (o.slide) return "Qwen4: --slide is unsupported";
+     if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
+     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
+@@ -24,6 +25,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+     const D = P.Drawer;
+     const A = @import("lanes_adapter.zig").Adapter(E, D, L);
+     const Hooks = @import("lane_snapshots.zig").Hooks(A, Api.prompt_cache);
++    const Mtp = @import("mtp_draft.zig").Drafter(E, A, L);
+     const Cost = @typeInfo(@FieldType(L.Model, "window_costs")).pointer.child;
+     return struct {
+         const Self = @This();
+@@ -38,6 +40,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+         clock: L.backend.WallClock = undefined,
+         core: L.Engine = undefined,
+         drafted: ?L.drafted.Drafted = null,
++        mtp: ?*Mtp = null,
+         costs: [5]Cost = undefined,
+         host: Api.LaneHost = undefined,
+         drawer_ready: bool = false,
+@@ -123,9 +126,18 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             var facts = h.adapter.facts();
+             facts.copy_drafts = o.drafts;
+             // A platform with a draft runtime wraps the adapter: the drafter reads its tapped rows after each forward.
+-            if (o.drafter != null and o.drafts) {
+-                if (!@hasDecl(P, "attachDrafter")) return p.reject("--drafter");
+-                h.drafted = try L.drafted.Drafted.init(a, h.adapter.backend(), try platform.attachDrafter(a, io, o, e, p));
++            // --drafter names an outside head; without it a checkpoint's own stored head drafts.
++            const depth: u32 = o.mtp_drafts orelse 3;
++            const own = o.drafter == null and o.drafts and depth != 0 and e.model.mtp != null and E.Gpu.kind == .metal;
++            if ((o.drafter != null and o.drafts) or own) {
++                if (own) {
++                    if (depth > @import("mtp_draft.zig").max_depth) return p.reject("--mtp-drafts");
++                    h.mtp = try Mtp.init(a, e, &h.adapter, depth);
++                    h.drafted = try L.drafted.Drafted.init(a, h.adapter.backend(), h.mtp.?.drafter());
++                } else {
++                    if (!@hasDecl(P, "attachDrafter")) return p.reject("--drafter");
++                    h.drafted = try L.drafted.Drafted.init(a, h.adapter.backend(), try platform.attachDrafter(a, io, o, e, p));
++                }
+                 h.drafted.?.first_rows = true;
+                 facts = h.drafted.?.facts(facts);
+                 // The depth rule prices a verify window by its rows: time this engine's own windows once.
+@@ -211,6 +223,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 d.deinit();
+                 h.drafted = null;
+             }
++            if (h.mtp) |m| {
++                if (h.p) |platform| try platform.storage.drain();
++                m.deinit();
++                h.mtp = null;
++            }
+             if (h.store_ready) {
+                 h.store.deinit();
+                 h.store_ready = false;
+diff --git a/zig/src/families/qwen4/reader.zig b/zig/src/families/qwen4/reader.zig
+index 21da2b74..75a2a810 100644
+--- a/zig/src/families/qwen4/reader.zig
++++ b/zig/src/families/qwen4/reader.zig
+@@ -55,6 +55,14 @@ pub const Reader = struct {
+         }
+         // mlx-lm drops the stored hash constants after checking them at conversion; the config rebuilds them.
+         if (r.namespace == .lm) return;
++        for (r.header.keys()) |name| if (std.mem.endsWith(u8, name, ".ngram_embedding.weight_scale")) {
++            // A sharded table's rows are read as stored, so any scale but one is refused (a ModelOpt table's own
++            // weight_scale is its format's, checked with the other scales above).
++            var shard: [320]u8 = undefined;
++            if (!r.header.contains(try std.fmt.bufPrint(&shard, "{s}.shards.0.weight", .{name[0 .. name.len - ".weight_scale".len]}))) continue;
++            const t = try r.get(name);
++            if (t.dtype != .bf16 or t.bytes.len != 2 or std.mem.readInt(u16, t.bytes[0..2], .little) != 0x3f80) return p.reject(name);
++        };
+         var ordinal: usize = 0;
+         for (0..c.layers) |layer| if (c.ple[layer]) {
+             var b: [256]u8 = undefined;
+@@ -82,10 +90,11 @@ pub const Reader = struct {
+ };
+ pub fn normPolicy(ns: weights.Namespace, c: *const cfg.Config, p: *cfg.Problem) !void {
+     // The supplied HF model defines gamma. A converted MLX namespace does not establish its exporter's norm rule.
+-    if (ns == .mlx and !c.norm_explicit) return p.reject("norm_weight_mode");
++    // A routed MLX checkpoint in this namespace is oMLX's, which keeps the reference's gammas.
++    if (ns == .mlx and !c.norm_explicit and c.experts == 0) return p.reject("norm_weight_mode");
+     // mlx-lm folds every gamma into its scale when it converts, so a declared gamma contradicts the layout.
+     if (ns == .lm and c.norm_explicit and c.norm_weights != .scale) return p.reject("norm_weight_mode");
+-    if (ns != .lm and c.experts > 0) return p.reject("routed experts need the mlx-lm layout");
++    if (ns != .lm and ns != .mlx and c.experts > 0) return p.reject("routed experts need an MLX layout");
+ }
+ /// The norm rule a namespace establishes on its own, applied before any weight is placed.
+ pub fn settle(ns: weights.Namespace, c: *cfg.Config) void {
+diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
+index 13f7d60b..571c8109 100644
+--- a/zig/src/families/qwen4/state.zig
++++ b/zig/src/families/qwen4/state.zig
+@@ -128,6 +128,11 @@ pub fn State(comptime B: type) type {
+             s.base_valid = false;
+             s.phase = .ready;
+         }
++        /// A state of indexed layers only keeps no frames: its newest kept rows are dropped by position alone.
++        pub fn rewind(s: *Self, count: usize) !void {
++            if (s.phase != .ready or s.layout.state_bytes != 0 or s.layout.history_bytes != 0 or count > s.pos) return error.Qwen4StatePhase;
++            s.pos -= count;
++        }
+         /// An interrupted forward rolls back to its untouched base; a failed base copy requires reset instead.
+         pub fn abort(s: *Self) !void {
+             if (!s.base_valid) return error.Qwen4StateMissingBase;
+diff --git a/zig/src/families/qwen4/weights.zig b/zig/src/families/qwen4/weights.zig
+index f2f456a9..fcc55d9f 100644
+--- a/zig/src/families/qwen4/weights.zig
++++ b/zig/src/families/qwen4/weights.zig
+@@ -24,7 +24,8 @@ pub const Shape = struct { rank: u8, dims: [3]usize = @splat(1) };
+ pub fn matrixShape(s: Shape) struct { n: usize, k: usize } {
+     return if (s.rank == 3) .{ .n = s.dims[0] * s.dims[1], .k = s.dims[2] } else .{ .n = s.dims[0], .k = s.dims[1] };
+ }
+-pub const Role = enum { matrix, norm, conv, scalar_vector, embedding, integer_vector };
++/// `unit_scale`: a stored table scale that must be one; it is checked and never placed.
++pub const Role = enum { matrix, norm, conv, scalar_vector, embedding, integer_vector, unit_scale };
+ pub const Want = struct { role: Role, shape: Shape, recipe: quant.Recipe = .{} };
+ pub const Stats = struct { tensors: usize = 0, matrices: usize = 0 };
+ 
+@@ -59,23 +60,18 @@ pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem)
+                 try w.raw(layer, "linear_attn.dt_bias", .scalar_vector, &.{c.value_heads});
+                 try w.raw(layer, "linear_attn.norm.weight", .norm, &.{c.value_dim});
+             },
+-            .indexed_attention => {
+-                try w.proj(layer, "self_attn.q_proj", 2 * c.heads * c.head_dim, c.hidden);
+-                try w.proj(layer, "self_attn.k_proj", c.kv_heads * c.head_dim, c.hidden);
+-                try w.proj(layer, "self_attn.v_proj", c.kv_heads * c.head_dim, c.hidden);
+-                try w.proj(layer, "self_attn.o_proj", c.hidden, c.heads * c.head_dim);
+-                try w.proj(layer, "self_attn.indexer.index_qk_proj", (c.index_heads + 1) * c.index_dim, c.hidden);
+-                for ([_][]const u8{ "self_attn.q_norm.weight", "self_attn.k_norm.weight" }) |name|
+-                    try w.raw(layer, name, .norm, &.{c.head_dim});
+-                for ([_][]const u8{ "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }) |name|
+-                    try w.raw(layer, name, .norm, &.{c.index_dim});
+-            },
++            .indexed_attention => try w.indexed(layer),
+         }
+         if (c.ple[i]) {
+             try w.ple(layer);
+             w.ple_ordinal += 1;
+         }
+     }
++    if (mtpStored(c, &w)) try w.head();
++}
++/// True when the checkpoint stores the one-layer routed draft head this family reads.
++fn mtpStored(c: *const cfg.Config, w: anytype) bool {
++    return c.mtp_layers == 1 and c.experts > 0 and w.has("mtp.fc_hidden.weight");
+ }
+ fn Walker(comptime Sink: type) type {
+     return struct {
+@@ -85,15 +81,13 @@ fn Walker(comptime Sink: type) type {
+         sink: Sink,
+         p: *cfg.Problem,
+         ple_ordinal: usize = 0,
+-        /// MLX stores a depthwise kernel as [C, K, 1]; the bytes are those of the reference's [C, 1, K].
+         fn conv(w: *W, stem: []const u8, tail: []const u8, channels: usize, taps: usize) !void {
+-            const dims: [3]usize = if (w.ns == .lm) .{ channels, taps, 1 } else .{ channels, 1, taps };
+-            try w.raw(stem, tail, .conv, &dims);
++            try w.raw(stem, tail, .conv, &.{ channels, 1, taps });
+         }
+         /// The router stays BF16 in every published conversion; the experts take the declared weight format.
+         fn routed(w: *W, layer: []const u8) !void {
+             const c = w.c;
+-            if (w.ns != .lm) return w.p.reject("routed experts need the mlx-lm layout");
++            if (w.ns != .lm and w.ns != .mlx) return w.p.reject("routed experts need an MLX layout");
+             var b: [256]u8 = undefined;
+             try w.sink.take(try std.fmt.bufPrint(&b, "{s}.mlp.gate", .{layer}), Want{ .role = .matrix, .shape = .{ .rank = 2, .dims = .{ c.experts, c.hidden, 1 } } });
+             for ([_][]const u8{ "gate_proj", "up_proj" }) |tail| try w.stack(try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp.{s}", .{ layer, tail }), c.expert_width, c.hidden);
+@@ -115,6 +109,38 @@ fn Walker(comptime Sink: type) type {
+             var b: [256]u8 = undefined;
+             try w.matrix(try std.fmt.bufPrint(&b, "{s}.{s}", .{ stem, tail }), n, k, .matrix);
+         }
++        fn has(w: *W, name: []const u8) bool {
++            const S = @typeInfo(Sink).pointer.child;
++            return if (@hasDecl(S, "has")) w.sink.has(name) else false;
++        }
++        /// The checkpoint's draft head: one indexed layer with routed experts over fused residual streams.
++        fn head(w: *W) !void {
++            const c = w.c;
++            try w.proj("mtp", "fc_embedding", c.hidden, c.hidden);
++            try w.proj("mtp", "fc_hidden", c.hidden, c.hidden);
++            try w.raw("mtp", "pre_fc_norm_embedding.weight", .norm, &.{c.hidden});
++            try w.raw("mtp", "pre_fc_norm_hidden.weight", .norm, &.{c.wide()});
++            try w.hc("mtp.hyper_connection_mixer", false);
++            const layer = "mtp.layers.0";
++            for ([_][]const u8{ "attn_hyper_connection", "mlp_hyper_connection" }) |part| {
++                var b: [128]u8 = undefined;
++                try w.hc(try std.fmt.bufPrint(&b, "{s}.{s}", .{ layer, part }), true);
++            }
++            try w.routed(layer);
++            try w.indexed(layer);
++        }
++        fn indexed(w: *W, layer: []const u8) !void {
++            const c = w.c;
++            try w.proj(layer, "self_attn.q_proj", 2 * c.heads * c.head_dim, c.hidden);
++            try w.proj(layer, "self_attn.k_proj", c.kv_heads * c.head_dim, c.hidden);
++            try w.proj(layer, "self_attn.v_proj", c.kv_heads * c.head_dim, c.hidden);
++            try w.proj(layer, "self_attn.o_proj", c.hidden, c.heads * c.head_dim);
++            try w.proj(layer, "self_attn.indexer.index_qk_proj", (c.index_heads + 1) * c.index_dim, c.hidden);
++            for ([_][]const u8{ "self_attn.q_norm.weight", "self_attn.k_norm.weight" }) |name|
++                try w.raw(layer, name, .norm, &.{c.head_dim});
++            for ([_][]const u8{ "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }) |name|
++                try w.raw(layer, name, .norm, &.{c.index_dim});
++        }
+         fn raw(w: *W, stem: []const u8, tail: []const u8, role: Role, dims: []const usize) !void {
+             var b: [256]u8 = undefined;
+             var shape: Shape = .{ .rank = @intCast(dims.len) };
+@@ -154,6 +180,14 @@ fn Walker(comptime Sink: type) type {
+             try w.raw(pre, "ple_embedding.ngram_heads_vocab_sizes", .integer_vector, &.{heads});
+             try w.raw(pre, "ple_embedding.ngram_heads_offsets", .integer_vector, &.{heads});
+             const rows = try ngram.tableRows(c.ngram_vocab, heads, w.ple_ordinal, c.ngram_divisor);
++            if (w.has(try std.fmt.bufPrint(&b, "{s}.ple.ple_embedding.ngram_embedding.shards.0.weight", .{stem}))) {
++                // oMLX keeps the table as equal row shards under one unit scale.
++                if (c.ngram_parts == 0 or rows % c.ngram_parts != 0) return w.p.reject("split_ngram_parts");
++                try w.sink.take(try std.fmt.bufPrint(&b, "{s}.ple.ple_embedding.ngram_embedding.weight_scale", .{stem}), Want{ .role = .unit_scale, .shape = .{ .rank = 1, .dims = .{ 1, 1, 1 } } });
++                for (0..c.ngram_parts) |i|
++                    try w.matrix(try std.fmt.bufPrint(&b, "{s}.ple.ple_embedding.ngram_embedding.shards.{d}", .{ stem, i }), rows / c.ngram_parts, c.ple_dim / heads, .embedding);
++                return;
++            }
+             try w.matrix(try std.fmt.bufPrint(&b, "{s}.ple.ple_embedding.ngram_embedding", .{stem}), rows, c.ple_dim / heads, .embedding);
+         }
+     };
+@@ -178,6 +212,13 @@ pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void
+         const e = map.get(name) orelse return p.reject(name);
+         if (w.role == .integer_vector) {
+             if (!same(e, .i64, w.shape.dims[0..w.shape.rank])) return p.reject(name);
++        } else if (w.role == .conv) {
++            // A depthwise kernel is [C, 1, K] in the reference and [C, K, 1] in MLX: the same bytes.
++            const d = w.shape.dims;
++            const swapped = [3]usize{ d[0], d[2], d[1] };
++            var ok = false;
++            for ([_][3]usize{ d, swapped }) |dims| ok = ok or same(e, .bf16, &dims) or same(e, .f32, &dims);
++            if (!ok) return p.reject(name);
+         } else if (!same(e, .bf16, w.shape.dims[0..w.shape.rank]) and
+             !same(e, .f32, w.shape.dims[0..w.shape.rank])) return p.reject(name);
+         return;
+@@ -233,6 +274,7 @@ pub fn admit(a: std.mem.Allocator, c: *const cfg.Config, ns: Namespace, map: st.
+ fn unread(c: *const cfg.Config, ns: Namespace, name: []const u8) bool {
+     if (c.vision and ns == .conditional and std.mem.startsWith(u8, name, "model.visual.")) return true;
+     if (c.vision and ns == .lm and std.mem.startsWith(u8, name, "model.vision_tower.")) return true;
++    if (c.vision and ns == .mlx and std.mem.startsWith(u8, name, "vision_tower.")) return true;
+     return c.mtp_layers > 0 and std.mem.startsWith(u8, name, "mtp.");
+ }
+ const HeaderSink = struct {
+@@ -249,6 +291,9 @@ const HeaderSink = struct {
+         if ((try s.used.getOrPut(s.a, key)).found_existing) return s.p.reject(name);
+         s.stats.tensors += 1;
+     }
++    pub fn has(s: *@This(), name: []const u8) bool {
++        return s.map.contains(name);
++    }
+     pub fn take(s: *@This(), name: []const u8, w: Want) !void {
+         try headers(name, w, s.map, s.p);
+         if (w.role != .matrix and w.role != .embedding) return s.mark(name);
+diff --git a/zig/src/native/qwen4_draft.zig b/zig/src/native/qwen4_draft.zig
+index 5e10dd24..872bde9a 100644
+--- a/zig/src/native/qwen4_draft.zig
++++ b/zig/src/native/qwen4_draft.zig
+@@ -11,8 +11,14 @@ const depth = 7;
+ const Lane = struct { context: *rt.Context, held: [depth]u32 = undefined, count: usize = 0 };
+ /// The target's stored output head (MLX affine words, scales and biases on the device) and its geometry.
+ pub const Head = struct { weight: mtl.Buffer, scales: mtl.Buffer, biases: mtl.Buffer, bits: u8, group: u32 };
+-pub const Target = struct { device: mtl.Device, queue: mtl.Queue, dir: []const u8, hidden: usize, vocab: usize, layers: usize, head: Head };
++/// `embed`: the stored embedding's tensor stem, code width and group.
++pub const Target = struct { device: mtl.Device, queue: mtl.Queue, dir: []const u8, hidden: usize, vocab: usize, layers: usize, head: Head, embed: []const u8, embed_bits: u8, embed_group: u32 };
+ 
++fn named(a: std.mem.Allocator, ck: *tf.checkpoint_metal.Checkpoint, stem: []const u8, tail: []const u8) !tf.checkpoint_metal.Tensor {
++    const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ stem, tail });
++    defer a.free(name);
++    return ck.get(name);
++}
+ pub const Drafter = struct {
+     a: std.mem.Allocator,
+     model: *rt.Model,
+@@ -34,7 +40,9 @@ pub const Drafter = struct {
+         // The draft block embeds its anchor and mask tokens with the target's table: only that table is staged here.
+         const shards = try tf.checkpoint_host.shardFiles(a, io, target.dir);
+         defer tf.checkpoint_host.freeShardFiles(a, shards);
+-        for (shards) |file| try d.embed.addFileSplitPrefixes(target.device, file, "", &.{"model.embed_tokens."}, null);
++        const stem = try std.fmt.allocPrint(a, "{s}.", .{target.embed});
++        defer a.free(stem);
++        for (shards) |file| try d.embed.addFileSplitPrefixes(target.device, file, "", &.{stem}, null);
+         d.embed.closeFiles();
+         d.dims = try target.device.buffer(4096, mtl.ResourceOptions.shared);
+         errdefer d.dims.deinit();
+@@ -47,7 +55,7 @@ pub const Drafter = struct {
+             .checkpoint = &d.embed,
+             .config = .{ .hidden = target.hidden, .vocab = target.vocab, .layers = target.layers },
+             .weights = .{
+-                .embed = .{ .weight = try d.embed.get("model.embed_tokens.weight"), .scales = try d.embed.get("model.embed_tokens.scales"), .biases = try d.embed.get("model.embed_tokens.biases"), .bits = h.bits, .group = h.group },
++                .embed = .{ .weight = try named(a, &d.embed, target.embed, "weight"), .scales = try named(a, &d.embed, target.embed, "scales"), .biases = try named(a, &d.embed, target.embed, "biases"), .bits = target.embed_bits, .group = target.embed_group },
+                 .head = .{ .words = .{ .buffer = raw.w }, .pairs = .{ .buffer = raw.scales }, .n = @intCast(raw.n), .k = @intCast(raw.k), .tile = 32, .slices = 1, .raw = raw, .bits = raw.bits, .group = h.group },
+             },
+             .glue = &d.glue,
+diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
+index aa93fae0..d59b5f93 100644
+--- a/zig/src/native/qwen4_metal.zig
++++ b/zig/src/native/qwen4_metal.zig
+@@ -53,7 +53,9 @@ const P = struct {
+             .mlx8 => 8,
+             else => return problem.reject("--drafter needs an MLX affine output head"),
+         };
+-        p.drafter = Draft.Drafter.init(a, io, .{ .device = p.storage.device, .queue = p.storage.queue, .dir = o.dir, .hidden = e.c.hidden, .vocab = e.c.vocab, .layers = e.c.layers, .head = .{ .weight = head.weight, .scales = head.scales, .biases = head.biases, .bits = bits, .group = @intCast(head.params.group) } }, o.drafter.?) catch |err| {
++        const embed = try e.c.quant.of(e.model.embedding, problem);
++        const embed_bits: u8 = @intCast(F.quant.affineBits(embed.format) orelse return problem.reject("--drafter needs an MLX affine embedding"));
++        p.drafter = Draft.Drafter.init(a, io, .{ .device = p.storage.device, .queue = p.storage.queue, .dir = o.dir, .hidden = e.c.hidden, .vocab = e.c.vocab, .layers = e.c.layers, .head = .{ .weight = head.weight, .scales = head.scales, .biases = head.biases, .bits = bits, .group = @intCast(head.params.group) }, .embed = e.model.embedding, .embed_bits = embed_bits, .embed_group = @intCast(embed.group) }, o.drafter.?) catch |err| {
+             std.log.err("qwen4: the DFlash2 head did not open: {s}", .{@errorName(err)});
+             return problem.reject("--drafter");
+         };
+-- 
+2.43.0
+

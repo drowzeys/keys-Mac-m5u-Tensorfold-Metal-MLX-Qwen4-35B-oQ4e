@@ -1,0 +1,1626 @@
+From bdd2d892ec56362d7ac3c18f5a5c9270a37ce097 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:38:27 -0500
+Subject: [PATCH 1/4] qwen4 Metal: routed checkpoints of any admitted shape on
+ the runtime-shaped path
+
+Routed experts beside the dense feed-forward, MLX 6-bit affine weights, the mlx-lm tensor layout, chunked affine
+projection kernels and routed-expert kernels with a one-simdgroup top-k.
+---
+ zig/kernels/metal/core/affine6.h              |  75 ++++++++
+ zig/kernels/metal/core/affine6_rows.metal     |  16 ++
+ zig/kernels/metal/core/routed_rows.metal      | 177 ++++++++++++++++++
+ zig/kernels/metal/core/weight_only.h          |   7 +-
+ zig/src/core/contract/weight_only.zig         |  23 ++-
+ zig/src/core/weight_only.zig                  |  15 +-
+ zig/src/families/qwen4/config.zig             |  45 ++++-
+ zig/src/families/qwen4/cuda_gpu.zig           |   4 +
+ zig/src/families/qwen4/device_weights.zig     |  51 +++--
+ .../families/qwen4/device_weights_test.zig    |   2 +-
+ zig/src/families/qwen4/engine.zig             |   1 +
+ zig/src/families/qwen4/gpu_ops.zig            |  56 ++++--
+ zig/src/families/qwen4/graph.zig              |   6 +-
+ zig/src/families/qwen4/metal_affine6.zig      |  67 +++++++
+ zig/src/families/qwen4/metal_gpu.zig          |  52 ++++-
+ zig/src/families/qwen4/metal_routed.zig       | 140 ++++++++++++++
+ zig/src/families/qwen4/model.zig              |  33 +++-
+ zig/src/families/qwen4/native_admission.zig   |  14 +-
+ zig/src/families/qwen4/native_host.zig        |   2 +-
+ zig/src/families/qwen4/quant.zig              |  43 ++++-
+ zig/src/families/qwen4/reader.zig             |  12 ++
+ zig/src/families/qwen4/weights.zig            |  88 +++++++--
+ zig/src/native/metal.zig                      |   1 +
+ zig/src/native/qwen4_metal.zig                |   8 +
+ 24 files changed, 858 insertions(+), 80 deletions(-)
+ create mode 100644 zig/kernels/metal/core/affine6.h
+ create mode 100644 zig/kernels/metal/core/affine6_rows.metal
+ create mode 100644 zig/kernels/metal/core/routed_rows.metal
+ create mode 100644 zig/src/families/qwen4/metal_affine6.zig
+ create mode 100644 zig/src/families/qwen4/metal_routed.zig
+
+diff --git a/zig/kernels/metal/core/affine6.h b/zig/kernels/metal/core/affine6.h
+new file mode 100644
+index 00000000..981ff5ed
+--- /dev/null
++++ b/zig/kernels/metal/core/affine6.h
+@@ -0,0 +1,75 @@
++// MLX 6-bit affine rows in 16-code chunks: three aligned words a chunk, one scale and bias a group, FP32 sums.
++#ifndef TF_AFFINE6_BODY
++#define TF_AFFINE6_BODY
++struct TfAffine6 {
++    int rows, n, k, x_stride;
++    int out_stride, out_offset, scale_kind, group_shift;
++};
++inline float a6_bf(ushort bits) { return as_type<float>(uint(bits) << 16); }
++inline ushort a6_round(float x) {
++    const uint bits = as_type<uint>(x);
++    if ((bits & 0x7fffffffu) > 0x7f800000u) return ushort((bits >> 16) | 0x40u);
++    return ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
++}
++inline float a6_meta(device const uchar* m, ulong i, int kind) {
++    if (kind == 2) return ((device const float*)m)[i];
++    const ushort bits = ((device const ushort*)m)[i];
++    return kind == 0 ? a6_bf(bits) : float(as_type<half>(bits));
++}
++// The 16 codes of one chunk, in stream order.
++inline void a6_codes(device const uint* w, thread float* q) {
++    const uint w0 = w[0], w1 = w[1], w2 = w[2];
++    q[0] = float(w0 & 63u);
++    q[1] = float((w0 >> 6) & 63u);
++    q[2] = float((w0 >> 12) & 63u);
++    q[3] = float((w0 >> 18) & 63u);
++    q[4] = float((w0 >> 24) & 63u);
++    q[5] = float(((w0 >> 30) | (w1 << 2)) & 63u);
++    q[6] = float((w1 >> 4) & 63u);
++    q[7] = float((w1 >> 10) & 63u);
++    q[8] = float((w1 >> 16) & 63u);
++    q[9] = float((w1 >> 22) & 63u);
++    q[10] = float(((w1 >> 28) | (w2 << 4)) & 63u);
++    q[11] = float((w2 >> 2) & 63u);
++    q[12] = float((w2 >> 8) & 63u);
++    q[13] = float((w2 >> 14) & 63u);
++    q[14] = float((w2 >> 20) & 63u);
++    q[15] = float(w2 >> 26);
++}
++// A chunk's inputs and their sum, the bias term's factor.
++inline float a6_inputs(device const ushort* x, thread float* v) {
++    float sum = 0.0f;
++    for (int i = 0; i < 16; i++) {
++        v[i] = a6_bf(x[i]);
++        sum += v[i];
++    }
++    return sum;
++}
++inline float a6_dot(device const uint* w, const thread float* v) {
++    float q[16];
++    a6_codes(w, q);
++    float dq = 0.0f;
++    for (int i = 0; i < 16; i++) dq = fma(q[i], v[i], dq);
++    return dq;
++}
++// Lane `lane` of output `col`: chunks lane, lane + 32, ... of the stored row against the inputs at `x`.
++inline float a6_lane(device const ushort* x, device const uint* w, device const uchar* s, device const uchar* b,
++                     ulong col, int k, int group_shift, int kind, int lane) {
++    const int chunks = k >> 4;
++    device const uint* row = w + col * ulong(chunks * 3);
++    const ulong meta = col * ulong(k >> group_shift);
++    float partial = 0.0f;
++    for (int c = lane; c < chunks; c += 32) {
++        float v[16];
++        const float sum = a6_inputs(x + c * 16, v);
++        const ulong g = meta + ulong((c << 4) >> group_shift);
++        partial += a6_meta(s, g, kind) * a6_dot(row + c * 3, v) + a6_meta(b, g, kind) * sum;
++    }
++    return partial;
++}
++// The lanes of one simdgroup in a fixed pairing order.
++inline float a6_reduce(float partial) {
++    for (uint offset = 16; offset; offset >>= 1) partial += simd_shuffle_xor(partial, offset);
++    return partial;
++}
++#endif
+diff --git a/zig/kernels/metal/core/affine6_rows.metal b/zig/kernels/metal/core/affine6_rows.metal
+new file mode 100644
+index 00000000..e22669ff
+--- /dev/null
++++ b/zig/kernels/metal/core/affine6_rows.metal
+@@ -0,0 +1,16 @@
++// MLX 6-bit affine projection rows; the build prefixes the shared chunk header at the marker.
++#include <metal_stdlib>
++using namespace metal;
++// TF_AFFINE6_HEADER
++
++// ((n + 3) / 4, rows) groups of 128: out[row * out_stride + out_offset + col] = bf16(W[col] . x[row]).
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_affine6_rows(
++    device const ushort* x [[buffer(0)]], device const uint* w [[buffer(1)]],
++    device const uchar* s [[buffer(2)]], device const uchar* b [[buffer(3)]],
++    device ushort* out [[buffer(4)]], constant TfAffine6& p [[buffer(5)]],
++    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    const int lane = lid & 31, col = int(group.x) * 4 + int(lid >> 5), row = int(group.y);
++    if (col >= p.n || row >= p.rows) return;
++    const float total = a6_reduce(a6_lane(x + ulong(row) * p.x_stride, w, s, b, ulong(col), p.k, p.group_shift, p.scale_kind, lane));
++    if (lane == 0) out[ulong(row) * p.out_stride + p.out_offset + col] = a6_round(total);
++}
+diff --git a/zig/kernels/metal/core/routed_rows.metal b/zig/kernels/metal/core/routed_rows.metal
+new file mode 100644
+index 00000000..d83ce3ae
+--- /dev/null
++++ b/zig/kernels/metal/core/routed_rows.metal
+@@ -0,0 +1,177 @@
++// Routed experts over stored weights: router logits, the top-k pick, gate/up, then down with the shared expert.
++// The build prefixes the shared weight-only header under these Metal scalar and pointer definitions.
++#include <metal_stdlib>
++using namespace metal;
++#define TF_INLINE inline
++#define TF_DATA device
++#define TF_INDEX ulong
++#define TF_FROM_BITS as_type<float>
++#define TF_TO_BITS as_type<uint>
++#define TF_LDEXP ldexp
++#define TF_FMA fma
++#define TF_HALF(bits) float(as_type<half>(ushort(bits)))
++// TF_WEIGHT_ONLY_HEADER
++// TF_AFFINE6_HEADER
++
++struct TfRouted {
++    int rows, experts, topk, width;
++    int hidden, group_shift, reserved1, reserved2;
++};
++// One output of one row: every lane's group partials in group order, as the projection kernel sums them.
++inline float tf_routed_dot(device const ushort* x, device const uchar* w, device const uchar* s, device const uchar* b,
++                           TfWeightOnly p, int row, int col, int lane) {
++    float total = 0.0f;
++    for (int first = 0; first < p.k; first += p.group) {
++        float partial = tf_wo_partial(x, w, s, b, p, row, col, first, lane, 0);
++        for (int offset = 16; offset; offset >>= 1) partial += simd_shuffle_xor(partial, offset);
++        total += partial;
++    }
++    return total;
++}
++inline float tf_routed_bf(float x) { return tf_wo_bf(tf_wo_round(x)); }
++// silu and sigmoid in fp32 with one BF16 rounding, as the dense activation rounds them.
++inline float tf_routed_silu(float x) {
++    const float e = exp(-abs(x));
++    return tf_routed_bf((x < 0 ? x * e : x) / (1.0f + e));
++}
++inline float tf_routed_sigmoid(float x) {
++    const float e = exp(-abs(x));
++    return tf_routed_bf((x < 0 ? e : 1.0f) / (1.0f + e));
++}
++
++// ((experts + 3) / 4, rows) groups of 128: FP32 router logits [rows, experts].
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed_logits(
++    device const ushort* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
++    device const uchar* s [[buffer(2)]], device const uchar* b [[buffer(3)]],
++    device float* logits [[buffer(4)]], constant TfWeightOnly& p [[buffer(5)]],
++    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    const int lane = lid & 31, col = int(group.x) * 4 + int(lid >> 5), row = int(group.y);
++    if (col >= p.n || row >= p.rows) return;
++    const float total = tf_routed_dot(x, w, s, b, p, row, col, lane);
++    if (lane == 0) logits[ulong(row) * p.n + col] = total;
++}
++
++// One simdgroup a row: lane l holds logits l, l + 32, ...; a round takes the largest (lowest id on a tie),
++// then the softmax over the picks. `experts` is a multiple of 32, at most 1024.
++[[kernel]] void tf_routed_pick(
++    device const float* logits [[buffer(0)]], device uint* ids [[buffer(1)]], device float* weights [[buffer(2)]],
++    constant TfRouted& r [[buffer(3)]], uint2 pos [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
++    const int row = int(pos.y);
++    if (row >= r.rows) return;
++    const int per = r.experts / 32;
++    float v[32];
++    for (int j = 0; j < per; j++) v[j] = logits[row * r.experts + j * 32 + int(lane)];
++    float picked[16];
++    int chosen[16];
++    for (int round = 0; round < r.topk; round++) {
++        float best = -INFINITY;
++        int id = r.experts;
++        for (int j = 0; j < per; j++) {
++            const int e = j * 32 + int(lane);
++            if (v[j] > best || (v[j] == best && e < id)) { best = v[j]; id = e; }
++        }
++        for (uint off = 16; off > 0; off /= 2) {
++            const float other = simd_shuffle_xor(best, off);
++            const int other_id = simd_shuffle_xor(id, off);
++            if (other > best || (other == best && other_id < id)) { best = other; id = other_id; }
++        }
++        // Non-finite logits leave no winner: the round's own index keeps every later read in range.
++        if (id >= r.experts) id = round;
++        picked[round] = best;
++        chosen[round] = id;
++        if (int(lane) == id % 32) v[id / 32] = -INFINITY;
++    }
++    if (lane != 0) return;
++    const float top = picked[0];
++    float sum = 0.0f;
++    for (int j = 0; j < r.topk; j++) {
++        picked[j] = exp(picked[j] - top);
++        sum += picked[j];
++    }
++    for (int j = 0; j < r.topk; j++) {
++        ids[row * r.topk + j] = uint(chosen[j]);
++        weights[row * r.topk + j] = picked[j] / sum;
++    }
++}
++
++// ((width + 3) / 4, rows * topk) groups of 128: act [rows * topk, width] = bf16(silu(gate x) * up x) of each pick.
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed_gate_up(
++    device const ushort* x [[buffer(0)]], device const uint* ids [[buffer(1)]],
++    device const uchar* gw [[buffer(2)]], device const uchar* gs [[buffer(3)]], device const uchar* gb [[buffer(4)]],
++    device const uchar* uw [[buffer(5)]], device const uchar* us [[buffer(6)]], device const uchar* ub [[buffer(7)]],
++    device ushort* act [[buffer(8)]], constant TfWeightOnly& p [[buffer(9)]], constant TfRouted& r [[buffer(10)]],
++    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    const int lane = lid & 31, i = int(group.x) * 4 + int(lid >> 5), slot = int(group.y);
++    if (i >= r.width || slot >= r.rows * r.topk) return;
++    const int row = slot / r.topk, col = int(ids[slot]) * r.width + i;
++    const float g = tf_routed_bf(tf_routed_dot(x, gw, gs, gb, p, row, col, lane));
++    const float u = tf_routed_bf(tf_routed_dot(x, uw, us, ub, p, row, col, lane));
++    if (lane == 0) act[ulong(slot) * r.width + i] = tf_wo_round(tf_routed_silu(g) * u);
++}
++
++// ((hidden + 3) / 4, rows) groups of 128: y = bf16(bf16(sum_j weight_j * bf16(down_j act_j)) + bf16(gate * shared)).
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed_down(
++    device const ushort* act [[buffer(0)]], device const uint* ids [[buffer(1)]], device const float* weights [[buffer(2)]],
++    device const uchar* dw [[buffer(3)]], device const uchar* ds [[buffer(4)]], device const uchar* db [[buffer(5)]],
++    device const ushort* shared [[buffer(6)]], device const ushort* shared_gate [[buffer(7)]],
++    device ushort* y [[buffer(8)]], constant TfWeightOnly& p [[buffer(9)]], constant TfRouted& r [[buffer(10)]],
++    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    const int lane = lid & 31, d = int(group.x) * 4 + int(lid >> 5), row = int(group.y);
++    if (d >= r.hidden || row >= r.rows) return;
++    float acc = 0.0f;
++    for (int j = 0; j < r.topk; j++) {
++        const int slot = row * r.topk + j;
++        const float t = tf_routed_bf(tf_routed_dot(act, dw, ds, db, p, slot, int(ids[slot]) * r.hidden + d, lane));
++        acc += weights[slot] * t;
++    }
++    const float gate = tf_routed_sigmoid(tf_wo_bf(shared_gate[row]));
++    const float kept = tf_routed_bf(gate * tf_wo_bf(shared[ulong(row) * r.hidden + d]));
++    if (lane == 0) y[ulong(row) * r.hidden + d] = tf_wo_round(tf_routed_bf(acc) + kept);
++}
++
++// tf_routed_gate_up for 6-bit stacked experts: both products read one decode of the chunk's inputs.
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed6_gate_up(
++    device const ushort* x [[buffer(0)]], device const uint* ids [[buffer(1)]],
++    device const uint* gw [[buffer(2)]], device const uchar* gs [[buffer(3)]], device const uchar* gb [[buffer(4)]],
++    device const uint* uw [[buffer(5)]], device const uchar* us [[buffer(6)]], device const uchar* ub [[buffer(7)]],
++    device ushort* act [[buffer(8)]], constant TfWeightOnly& p [[buffer(9)]], constant TfRouted& r [[buffer(10)]],
++    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    const int lane = lid & 31, i = int(group.x) * 4 + int(lid >> 5), slot = int(group.y);
++    if (i >= r.width || slot >= r.rows * r.topk) return;
++    const int chunks = p.k >> 4, shift = r.group_shift;
++    const ulong col = ulong(ids[slot]) * r.width + i, meta = col * ulong(p.k >> shift);
++    device const ushort* xr = x + ulong(slot / r.topk) * p.k;
++    device const uint* gr = gw + col * ulong(chunks * 3);
++    device const uint* ur = uw + col * ulong(chunks * 3);
++    float gate = 0.0f, up = 0.0f;
++    for (int c = lane; c < chunks; c += 32) {
++        float v[16];
++        const float sum = a6_inputs(xr + c * 16, v);
++        const ulong at = meta + ulong((c << 4) >> shift);
++        gate += a6_meta(gs, at, p.scale_kind) * a6_dot(gr + c * 3, v) + a6_meta(gb, at, p.scale_kind) * sum;
++        up += a6_meta(us, at, p.scale_kind) * a6_dot(ur + c * 3, v) + a6_meta(ub, at, p.scale_kind) * sum;
++    }
++    const float g = tf_routed_bf(a6_reduce(gate)), u = tf_routed_bf(a6_reduce(up));
++    if (lane == 0) act[ulong(slot) * r.width + i] = tf_wo_round(tf_routed_silu(g) * u);
++}
++
++// tf_routed_down for 6-bit stacked experts.
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_routed6_down(
++    device const ushort* act [[buffer(0)]], device const uint* ids [[buffer(1)]], device const float* weights [[buffer(2)]],
++    device const uint* dw [[buffer(3)]], device const uchar* ds [[buffer(4)]], device const uchar* db [[buffer(5)]],
++    device const ushort* shared [[buffer(6)]], device const ushort* shared_gate [[buffer(7)]],
++    device ushort* y [[buffer(8)]], constant TfWeightOnly& p [[buffer(9)]], constant TfRouted& r [[buffer(10)]],
++    uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    const int lane = lid & 31, d = int(group.x) * 4 + int(lid >> 5), row = int(group.y);
++    if (d >= r.hidden || row >= r.rows) return;
++    float acc = 0.0f;
++    for (int j = 0; j < r.topk; j++) {
++        const int slot = row * r.topk + j;
++        const ulong col = ulong(ids[slot]) * r.hidden + d;
++        const float t = tf_routed_bf(a6_reduce(a6_lane(act + ulong(slot) * p.k, dw, ds, db, col, p.k, r.group_shift, p.scale_kind, lane)));
++        acc += weights[slot] * t;
++    }
++    const float gate = tf_routed_sigmoid(tf_wo_bf(shared_gate[row]));
++    const float kept = tf_routed_bf(gate * tf_wo_bf(shared[ulong(row) * r.hidden + d]));
++    if (lane == 0) y[ulong(row) * r.hidden + d] = tf_wo_round(tf_routed_bf(acc) + kept);
++}
+diff --git a/zig/kernels/metal/core/weight_only.h b/zig/kernels/metal/core/weight_only.h
+index a81d29ba..6086bc09 100644
+--- a/zig/kernels/metal/core/weight_only.h
++++ b/zig/kernels/metal/core/weight_only.h
+@@ -42,9 +42,12 @@ TF_INLINE float tf_wo_weight(TF_DATA const unsigned char* w, TF_DATA const unsig
+         const float local_scale = tf_wo_fp8(s[(TF_INDEX)col * (p.k / 16) + k / 16]);
+         return (tf_wo_fp4(code) * local_scale) * p.global_scale;
+     }
+-    const int bits = p.format == 1 ? 4 : 8;
++    const int bits = p.format == 1 ? 4 : p.format == 5 ? 6 : 8;
+     const TF_INDEX byte = at * bits / 8;
+-    const unsigned code = (w[byte] >> ((at * bits) & 7)) & ((1u << bits) - 1);
++    unsigned word = w[byte];
++    // A 6-bit code can cross one byte boundary; a row's last code never does.
++    if (p.format == 5 && ((at * bits) & 7) > 2) word |= unsigned(w[byte + 1]) << 8;
++    const unsigned code = (word >> ((at * bits) & 7)) & ((1u << bits) - 1);
+     const TF_INDEX group = (TF_INDEX)col * (p.k / p.group) + k / p.group;
+     return TF_FMA(float(code), tf_wo_meta(s, group, p.scale_kind), tf_wo_meta(b, group, p.scale_kind));
+ }
+diff --git a/zig/src/core/contract/weight_only.zig b/zig/src/core/contract/weight_only.zig
+index fb6d3af9..0634dced 100644
+--- a/zig/src/core/contract/weight_only.zig
++++ b/zig/src/core/contract/weight_only.zig
+@@ -5,12 +5,12 @@ const quant = @import("../quant/quant.zig");
+ pub const Control = enum(u3) { production, nan, repeat, tail, sums };
+ pub const Variant = struct { format: wo.Format, group: c_int = 64, scale_kind: wo.Scale = .bf16 };
+ pub const variants = blk: {
+-    var out: [21]Variant = undefined;
++    var out: [30]Variant = undefined;
+     out[0] = .{ .format = .bf16 };
+     out[1] = .{ .format = .fp8 };
+     out[2] = .{ .format = .nvfp4 };
+     var i: usize = 3;
+-    for ([_]wo.Format{ .mlx4, .mlx8 }) |format| for ([_]c_int{ 32, 64, 128 }) |group| for (std.enums.values(wo.Scale)) |kind| {
++    for ([_]wo.Format{ .mlx4, .mlx8, .mlx6 }) |format| for ([_]c_int{ 32, 64, 128 }) |group| for (std.enums.values(wo.Scale)) |kind| {
+         out[i] = .{ .format = format, .group = group, .scale_kind = kind };
+         i += 1;
+     };
+@@ -56,7 +56,7 @@ pub const Fixture = struct {
+                 for (weight) |*v| v.* = random.int(u8);
+                 @memset(scales, 0x30);
+             },
+-            .mlx4, .mlx8 => {
++            .mlx4, .mlx8, .mlx6 => {
+                 for (weight) |*v| v.* = random.int(u8);
+                 for (0..scales.len / @as(usize, if (p.scale_kind == .f32) 4 else 2)) |i| {
+                     meta(scales, i, 1.0 / 32.0, p.scale_kind);
+@@ -79,8 +79,11 @@ pub const Fixture = struct {
+                     @memset(weight, 0x22);
+                     @memset(scales, 0x38);
+                 },
+-                .mlx4, .mlx8 => {
+-                    @memset(weight, if (p.format == .mlx4) 0x11 else 1);
++                .mlx4, .mlx8, .mlx6 => {
++                    // 0x41, 0x10, 0x04 repeated is the 6-bit stream of ones.
++                    if (p.format == .mlx6) {
++                        for (weight, 0..) |*v, i| v.* = ([3]u8{ 0x41, 0x10, 0x04 })[i % 3];
++                    } else @memset(weight, if (p.format == .mlx4) 0x11 else 1);
+                     for (0..scales.len / @as(usize, if (p.scale_kind == .f32) 4 else 2)) |i| {
+                         meta(scales, i, 1, p.scale_kind);
+                         meta(biases, i, 0, p.scale_kind);
+@@ -114,9 +117,9 @@ pub const Fixture = struct {
+                 const code: u4 = @truncate(f.weight[at / 2] >> @as(u3, @intCast((at % 2) * 4)));
+                 break :blk quant.nvfp4.e2m1(code) * quant.fp8.e4m3(f.scales[col * (k / 16) + i / 16]) * @as(f64, f.p.global_scale);
+             },
+-            .mlx4, .mlx8 => {
+-                const bits: usize = if (f.p.format == .mlx4) 4 else 8;
+-                const code = (f.weight[at * bits / 8] >> @as(u3, @intCast((at * bits) % 8))) & (if (bits == 4) @as(u8, 15) else 255);
++            .mlx4, .mlx8, .mlx6 => {
++                const bits: usize = if (f.p.format == .mlx4) 4 else if (f.p.format == .mlx6) 6 else 8;
++                const code = wo.code(f.weight, at, bits);
+                 const group = col * (k / @as(usize, @intCast(f.p.group))) + i / @as(usize, @intCast(f.p.group));
+                 const first = @as(f64, @floatFromInt(code)) * scale(f.scales, group, f.p.scale_kind);
+                 const last = scale(f.biases, group, f.p.scale_kind);
+@@ -174,7 +177,7 @@ pub fn Case(comptime contract: type, comptime B: type) type {
+         pub fn kernel(self: *Self) g.Kernel {
+             const label = std.fmt.bufPrint(&self.label, "{s} weight-only {t} g{d} {t} {t}", .{ B.name, self.format, self.group, self.scale_kind, self.control }) catch unreachable;
+             const step: usize = switch (self.format) {
+-                .mlx4, .mlx8 => @intCast(self.group),
++                .mlx4, .mlx8, .mlx6 => @intCast(self.group),
+                 .nvfp4 => 16,
+                 else => 1,
+             };
+@@ -201,7 +204,7 @@ pub fn Case(comptime contract: type, comptime B: type) type {
+         const vt = g.hooks(Self);
+         pub fn prepare(self: *Self, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+             const step: usize = switch (self.format) {
+-                .mlx4, .mlx8 => @intCast(self.group),
++                .mlx4, .mlx8, .mlx6 => @intCast(self.group),
+                 .nvfp4 => 16,
+                 else => 1,
+             };
+diff --git a/zig/src/core/weight_only.zig b/zig/src/core/weight_only.zig
+index a1c5ba80..b0e9e4bd 100644
+--- a/zig/src/core/weight_only.zig
++++ b/zig/src/core/weight_only.zig
+@@ -1,6 +1,6 @@
+ //! Raw stored weight layouts with BF16 activations, shared by the Metal and CUDA projection adapters.
+ const std = @import("std");
+-pub const Format = enum(c_int) { bf16, mlx4, mlx8, fp8, nvfp4 };
++pub const Format = enum(c_int) { bf16, mlx4, mlx8, fp8, nvfp4, mlx6 };
+ pub const Scale = enum(c_int) { bf16, f16, f32 };
+ pub const Params = extern struct {
+     rows: c_int,
+@@ -18,7 +18,7 @@ pub fn validate(p: Params) !Sizes {
+     if (p.rows < 1 or p.rows > 128 or p.n < 1 or p.k < 1 or p.reserved0 != 0 or p.reserved1 != 0) return error.WeightOnlyShape;
+     if (!std.math.isFinite(p.global_scale)) return error.WeightOnlyScale;
+     switch (p.format) {
+-        .mlx4, .mlx8 => if ((p.group != 32 and p.group != 64 and p.group != 128) or @mod(p.k, p.group) != 0) return error.WeightOnlyGroup,
++        .mlx4, .mlx8, .mlx6 => if ((p.group != 32 and p.group != 64 and p.group != 128) or @mod(p.k, p.group) != 0) return error.WeightOnlyGroup,
+         .nvfp4 => if (@mod(p.k, 16) != 0 or p.group != 64) return error.WeightOnlyGroup,
+         .bf16, .fp8 => if (p.group != 64) return error.WeightOnlyGroup,
+     }
+@@ -28,7 +28,7 @@ pub fn validate(p: Params) !Sizes {
+     const nk = try std.math.mul(usize, n, k);
+     const scale_bytes: usize = if (p.scale_kind == .f32) 4 else 2;
+     const groups = switch (p.format) {
+-        .mlx4, .mlx8 => nk / @as(usize, @intCast(p.group)),
++        .mlx4, .mlx8, .mlx6 => nk / @as(usize, @intCast(p.group)),
+         else => 0,
+     };
+     const tables = try std.math.mul(usize, groups, scale_bytes);
+@@ -38,12 +38,21 @@ pub fn validate(p: Params) !Sizes {
+             .bf16 => try std.math.mul(usize, nk, 2),
+             .mlx4, .nvfp4 => nk / 2,
+             .mlx8, .fp8 => nk,
++            // MLX packs 6-bit codes as one little-endian bit stream a row: four codes in three bytes.
++            .mlx6 => nk / 4 * 3,
+         },
+         .scales = if (p.format == .nvfp4) nk / 16 else tables,
+         .biases = tables,
+         .out = try std.math.mul(usize, try std.math.mul(usize, rows, n), 2),
+     };
+ }
++/// Code `at` of an MLX affine bit stream (4, 6 or 8 bits); a 6-bit code may span two bytes.
++pub fn code(bytes: []const u8, at: usize, bits: usize) u8 {
++    const bit = at * bits;
++    var word: u16 = bytes[bit / 8];
++    if (bit % 8 + bits > 8) word |= @as(u16, bytes[bit / 8 + 1]) << 8;
++    return @truncate((word >> @intCast(bit % 8)) & ((@as(u16, 1) << @intCast(bits)) - 1));
++}
+ pub const Range = struct { address: usize, len: usize };
+ fn overlap(a: Range, b: Range) bool {
+     if (a.len == 0 or b.len == 0) return false;
+diff --git a/zig/src/families/qwen4/config.zig b/zig/src/families/qwen4/config.zig
+index 0c1f37fc..e00e9b3f 100644
+--- a/zig/src/families/qwen4/config.zig
++++ b/zig/src/families/qwen4/config.zig
+@@ -1,4 +1,4 @@
+-//! Qwen4 dense admission. Kernel observations never supply missing checkpoint dimensions.
++//! Qwen4 dense and routed admission. Kernel observations never supply missing checkpoint dimensions.
+ const std = @import("std");
+ const f = @import("fields.zig");
+ const q = @import("quant.zig");
+@@ -14,7 +14,13 @@ pub const Config = struct {
+     hidden: usize,
+     vocab: usize,
+     layers: usize,
++    /// The dense feed-forward width; zero when every layer routes experts.
+     intermediate: usize,
++    /// Routed experts a layer (0: dense), the routes a token takes, and the routed and shared expert widths.
++    experts: usize = 0,
++    topk: usize = 0,
++    expert_width: usize = 0,
++    shared_width: usize = 0,
+     context: usize,
+     heads: usize,
+     kv_heads: usize,
+@@ -82,10 +88,13 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
+     const root = try f.object(doc.value, "config.json", p);
+     const text = if (root.get("text_config")) |v| try f.object(v, "text_config", p) else root;
+     const tag = root.get("model_type") orelse return p.reject("model_type");
+-    if (!f.word(tag, "qwen4") and !f.word(tag, "qwen4_text")) return p.reject("model_type");
++    // transformers' qwen4_moe is qwen4_exp renamed: the routed-expert schema of the same layer graph.
++    const moe = f.word(tag, "qwen4_moe") or f.word(tag, "qwen4_exp") or f.word(tag, "qwen4_moe_text") or f.word(tag, "qwen4_exp_text");
++    if (!moe and !f.word(tag, "qwen4") and !f.word(tag, "qwen4_text")) return p.reject("model_type");
+     if (root.get("text_config") != null) {
+         const t = text.get("model_type") orelse return p.reject("text_config.model_type");
+-        if (!f.word(t, "qwen4_text")) return p.reject("text_config.model_type");
++        const ok = if (moe) f.word(t, "qwen4_moe_text") or f.word(t, "qwen4_exp_text") else f.word(t, "qwen4_text");
++        if (!ok) return p.reject("text_config.model_type");
+     }
+     // Official Qwen4 checkpoints carry a vision tower; text serving never reads it, like the reference text model.
+     const wrapped = root.get("text_config") != null;
+@@ -100,7 +109,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
+         "quantization",         "quantization_config", "eos_token_id",
+         "bos_token_id",         "pad_token_id",        "tie_word_embeddings",
+         "image_token_id",       "video_token_id",      "vision_start_token_id",
+-        "vision_end_token_id",
++        "vision_end_token_id",  "language_model_only",
+     }, p);
+     try f.known(text, &.{
+         "model_type",                      "architectures",       "torch_dtype",           "dtype",                              "transformers_version",    "_name_or_path",         "_commit_hash",
+@@ -112,15 +121,21 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
+         "ngram_size",                      "heads_per_ngram",     "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "split_ngram_parts",       "seed",                  "eos_token_id",
+         "bos_token_id",                    "pad_token_id",        "tie_word_embeddings",   "initializer_range",                  "num_experts",             "num_experts_per_tok",   "moe_intermediate_size",
+         "shared_expert_intermediate_size", "decoder_sparse_step", "mlp_only_layers",       "mlp_layer_types",                    "mtp_num_hidden_layers",   "mtp",                   "quantization",
+-        "quantization_config",             "vision_config",       "norm_weight_mode",
++        "quantization_config",             "vision_config",       "norm_weight_mode",      "output_router_logits",               "router_aux_loss_coef",    "mtp_use_dedicated_embeddings",
++        "partial_rotary_factor",
+     }, p);
+ 
+-    for ([_][]const u8{ "num_experts", "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size", "decoder_sparse_step", "mlp_only_layers", "rope_scaling" }) |name| {
++    for ([_][]const u8{ "decoder_sparse_step", "mlp_only_layers", "rope_scaling" }) |name| {
+         if (text.get(name)) |v| if (v != .null) return p.reject(name);
+     }
++    const routed = [_][]const u8{ "num_experts", "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size" };
++    if (!moe) for (routed) |name| {
++        if (text.get(name)) |v| if (v != .null) return p.reject(name);
++    };
++    if (moe) if (text.get("intermediate_size")) |v| if (v != .null) return p.reject("intermediate_size");
+     // MTP layers only draft; the reference text model ignores `mtp.*`, so plain decoding leaves them unread.
+     const mtp_layers = try f.natural(text, "mtp_num_hidden_layers", 0, p);
+-    if (text.get("mtp")) |v| if (v != .null) return p.reject("mtp");
++    if (text.get("mtp")) |v| if (v != .null and (!moe or v != .object)) return p.reject("mtp");
+     try f.fixed(text, "hidden_act", .{ .string = "silu" }, p);
+     try f.fixed(text, "attention_bias", .{ .bool = false }, p);
+     try f.fixed(text, "attn_output_gate", .{ .bool = true }, p);
+@@ -143,6 +158,8 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
+     const part = try f.number(rope.get("partial_rotary_factor") orelse return p.reject("partial_rotary_factor"), "partial_rotary_factor", p);
+     const theta = try f.number(rope.get("rope_theta") orelse return p.reject("rope_theta"), "rope_theta", p);
+     if (part < 0 or part > 1 or theta <= 0) return p.reject("rope_parameters");
++    // A text-level copy of the factor must repeat the rope block's.
++    if (text.get("partial_rotary_factor")) |v| if (try f.number(v, "partial_rotary_factor", p) != part) return p.reject("partial_rotary_factor");
+     const rd = @as(f64, @floatFromInt(hd)) * part;
+     if (rd != @floor(rd) or rd > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return p.reject("partial_rotary_factor");
+     const rotary: usize = @intFromFloat(rd);
+@@ -165,7 +182,11 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
+         .hidden = h,
+         .vocab = try f.int(text, "vocab_size", p),
+         .layers = try f.int(text, "num_hidden_layers", p),
+-        .intermediate = try f.int(text, "intermediate_size", p),
++        .intermediate = if (moe) 0 else try f.int(text, "intermediate_size", p),
++        .experts = if (moe) try f.int(text, routed[0], p) else 0,
++        .topk = if (moe) try f.int(text, routed[1], p) else 0,
++        .expert_width = if (moe) try f.int(text, routed[2], p) else 0,
++        .shared_width = if (moe) try f.int(text, routed[3], p) else 0,
+         .context = try f.int(text, "max_position_embeddings", p),
+         .heads = nh,
+         .kv_heads = nkv,
+@@ -201,6 +222,12 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
+         .quant = try q.parse(root, text, p),
+     };
+     if (c.layers > max_layers) return p.reject("num_hidden_layers");
++    // The route kernel ranks 32 experts a lane and keeps at most 16 routes a token.
++    if (moe and (c.topk > c.experts or c.topk > 16 or c.experts % 32 != 0 or c.experts > 1024)) return p.reject("num_experts_per_tok");
++    for ([_][2]usize{ .{ c.experts, c.expert_width }, .{ c.experts * c.expert_width, h }, .{ c.shared_width, h } }) |pair| {
++        const n = std.math.mul(usize, pair[0], pair[1]) catch return p.reject("dimensions");
++        if (n > std.math.maxInt(i32)) return p.reject("dimensions");
++    }
+     if (nh % nkv != 0) return p.reject("num_key_value_heads");
+     if (c.value_heads % c.key_heads != 0) return p.reject("linear_num_value_heads");
+     if (c.streams <= 1) return p.reject("hc_count");
+@@ -234,7 +261,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
+     }
+     if (text.get("mlp_layer_types")) |v| {
+         if (v != .array or v.array.items.len != c.layers) return p.reject("mlp_layer_types");
+-        for (v.array.items) |kind| if (!f.word(kind, "dense")) return p.reject("mlp_layer_types");
++        for (v.array.items) |kind| if (moe or !f.word(kind, "dense")) return p.reject("mlp_layer_types");
+     }
+     if (text.get("ple_layer_ids")) |ple| {
+         if (ple != .array) return p.reject("ple_layer_ids");
+diff --git a/zig/src/families/qwen4/cuda_gpu.zig b/zig/src/families/qwen4/cuda_gpu.zig
+index 328f7e86..efeff5f5 100644
+--- a/zig/src/families/qwen4/cuda_gpu.zig
++++ b/zig/src/families/qwen4/cuda_gpu.zig
+@@ -108,6 +108,10 @@ pub fn Gpu(comptime C: type) type {
+         pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
+             try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding }, .{ try view(Pointwise.View, &x), try view(Pointwise.View, &branch), try view(Pointwise.View, &injection), try view(Pointwise.View, &y) });
+         }
++        /// Routed experts have no CUDA kernel in this family yet.
++        pub fn routed(_: *Self, _: Model.Routed, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor, _: Tensor) !void {
++            return error.Qwen4RoutedLayer;
++        }
+         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
+             try g.hc.?.encode(g.backend.stream, .act, .{ .rows = gate.rows, .width = gate.width }, &.{ try view(Hc.View, &gate), try view(Hc.View, &up), try view(Hc.View, &y) });
+         }
+diff --git a/zig/src/families/qwen4/device_weights.zig b/zig/src/families/qwen4/device_weights.zig
+index 55a3fbad..2f3a8f5b 100644
+--- a/zig/src/families/qwen4/device_weights.zig
++++ b/zig/src/families/qwen4/device_weights.zig
+@@ -22,6 +22,32 @@ pub fn Placed(comptime B: type) type {
+             scales: B.Buffer,
+             biases: B.Buffer,
+             params: wo.Params,
++            /// The first stored output row this projection reads; its `params.n` rows follow it.
++            first: usize = 0,
++            /// The byte offsets of row `first` in the weight, scale and bias buffers.
++            pub fn offsets(m: Matrix) [3]usize {
++                const k: usize = @intCast(m.params.k);
++                const meta: usize = switch (m.params.format) {
++                    .mlx4, .mlx8, .mlx6 => k / @as(usize, @intCast(m.params.group)) * @as(usize, if (m.params.scale_kind == .f32) 4 else 2),
++                    .nvfp4 => k / 16,
++                    else => 0,
++                };
++                const row: usize = switch (m.params.format) {
++                    .bf16 => k * 2,
++                    .mlx4, .nvfp4 => k / 2,
++                    .mlx8, .fp8 => k,
++                    .mlx6 => k / 4 * 3,
++                };
++                return .{ m.first * row, m.first * meta, if (m.params.format == .nvfp4) 0 else m.first * meta };
++            }
++            /// Rows `first .. first + n` of this projection, sharing its buffers.
++            pub fn rows(m: Matrix, first: usize, n: usize) !Matrix {
++                if (n == 0 or first > @as(usize, @intCast(m.params.n)) or n > @as(usize, @intCast(m.params.n)) - first) return error.Qwen4ProjectionShape;
++                var out = m;
++                out.first = m.first + first;
++                out.params.n = @intCast(n);
++                return out;
++            }
+         };
+         a: std.mem.Allocator,
+         storage: std.heap.ArenaAllocator,
+@@ -104,14 +130,15 @@ pub fn Placed(comptime B: type) type {
+             const recipe = want.recipe;
+             const scale = switch (recipe.format) {
+                 .bf16 => self.dummy,
+-                .mlx4, .mlx8 => try self.raw(name, "scales"),
++                .mlx4, .mlx8, .mlx6 => try self.raw(name, "scales"),
+                 .fp8 => self.dummy,
+                 .nvfp4 => try self.raw(name, "weight_scale"),
+             };
+-            const biases = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.raw(name, "biases") else self.dummy;
++            const affine = @import("quant.zig").affineBits(recipe.format) != null;
++            const biases = if (affine) try self.raw(name, "biases") else self.dummy;
+             const weight = try self.raw(name, "weight");
+             if (self.dry) return;
+-            const kind: wo.Scale = if (recipe.format == .mlx4 or recipe.format == .mlx8) switch ((try self.tensor(name, "scales")).dtype) {
++            const kind: wo.Scale = if (affine) switch ((try self.tensor(name, "scales")).dtype) {
+                 .bf16 => .bf16,
+                 .f16 => .f16,
+                 .f32 => .f32,
+@@ -123,10 +150,10 @@ pub fn Placed(comptime B: type) type {
+             } else 1;
+             const p: wo.Params = .{
+                 .rows = 1,
+-                .n = @intCast(want.shape.dims[0]),
+-                .k = @intCast(want.shape.dims[1]),
++                .n = @intCast(schema.matrixShape(want.shape).n),
++                .k = @intCast(schema.matrixShape(want.shape).k),
+                 .format = @fromBackingInt(@intCast(@backingInt(recipe.format))),
+-                .group = if (recipe.format == .mlx4 or recipe.format == .mlx8) @intCast(recipe.group) else 64,
++                .group = if (affine) @intCast(recipe.group) else 64,
+                 .scale_kind = kind,
+                 .global_scale = global,
+             };
+@@ -144,6 +171,7 @@ pub fn Placed(comptime B: type) type {
+                 .bf16, .fp8 => w.shape[1],
+                 .mlx4 => try std.math.mul(usize, w.shape[1], 8),
+                 .mlx8 => try std.math.mul(usize, w.shape[1], 4),
++                .mlx6 => try std.math.mul(usize, w.shape[1], 16) / 3,
+                 .nvfp4 => try std.math.mul(usize, w.shape[1], 2),
+             };
+             if (width != stored_width) return error.Qwen4LookupShape;
+@@ -152,9 +180,10 @@ pub fn Placed(comptime B: type) type {
+                 for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, w.bytes[2 * (id * width + i) ..][0..2], .little);
+                 return;
+             }
+-            const bits: usize = if (recipe.format == .mlx4) 4 else 8;
+-            const s = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.tensor(name, "scales") else try self.tensor(name, "weight_scale");
+-            const b: ?st.Tensor = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.tensor(name, "biases") else null;
++            const affine_bits = @import("quant.zig").affineBits(recipe.format);
++            const bits: usize = affine_bits orelse 8;
++            const s = if (affine_bits != null) try self.tensor(name, "scales") else try self.tensor(name, "weight_scale");
++            const b: ?st.Tensor = if (affine_bits != null) try self.tensor(name, "biases") else null;
+             const global: f32 = if (recipe.format == .fp8 or recipe.format == .nvfp4) blk: {
+                 const t = try self.tensor(name, if (recipe.format == .fp8) "weight_scale" else "weight_scale_2");
+                 break :blk @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
+@@ -163,8 +192,8 @@ pub fn Placed(comptime B: type) type {
+                 const at = id * width + i;
+                 const decoded: f32 = switch (recipe.format) {
+                     .bf16 => unreachable,
+-                    .mlx4, .mlx8 => blk: {
+-                        const code = (w.bytes[at * bits / 8] >> @as(u3, @intCast((at * bits) % 8))) & (if (bits == 4) @as(u8, 15) else 255);
++                    .mlx4, .mlx8, .mlx6 => blk: {
++                        const code = wo.code(w.bytes, at, bits);
+                         const g = id * (width / recipe.group) + i / recipe.group;
+                         break :blk @mulAdd(f32, @floatFromInt(code), scalar(s, g), scalar(b.?, g));
+                     },
+diff --git a/zig/src/families/qwen4/device_weights_test.zig b/zig/src/families/qwen4/device_weights_test.zig
+index e612208a..35112ccb 100644
+--- a/zig/src/families/qwen4/device_weights_test.zig
++++ b/zig/src/families/qwen4/device_weights_test.zig
+@@ -105,7 +105,7 @@ test "Qwen4 placement: real MLX4 MLX8 FP8 and NVFP4 storage retains A16 maps and
+         var model = try @import("model.zig").Model(Recording).init(a, &weights, &problem);
+         defer model.deinit();
+         try std.testing.expectEqual(@as(usize, 2), model.layers.len);
+-        try std.testing.expectEqual(c.intermediate, @as(usize, @intCast(model.layers[0].dense.gate.params.n)));
++        try std.testing.expectEqual(c.intermediate, @as(usize, @intCast(model.layers[0].feed.dense.gate.params.n)));
+         try std.testing.expect(!model.layers[0].mixer.linear.norm.centered);
+         try std.testing.expect(model.layers[0].attention.norm.centered);
+         try std.testing.expect(model.layers[0].attention.norm.prepared);
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index 6101f935..69e3aa50 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -57,6 +57,7 @@ pub fn Engine(comptime G: type) type {
+             _ = try admission.check(&e.c, G.kind, p);
+             e.reader = try @import("reader.zig").Reader.open(a, io, dir, &e.c, p);
+             e.stage = .reader;
++            @import("reader.zig").settle(e.reader.namespace, &e.c);
+             const bytes = try Placed.measure(a, &e.reader, &e.c, p);
+             e.plan = try admission.Plan.make(&e.c, G.kind, bytes, o, p);
+             e.weights = try Placed.open(a, b, &e.reader, &e.c, e.plan.weights, p);
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index fe060ffa..dab03481 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -43,12 +43,15 @@ pub fn Ops(comptime G: type) type {
+         }
+         pub fn embed(o: *Self, tokens: []const u32, hidden: usize, streams: usize) !Tensor {
+             const h = try o.take(tokens.len, hidden * streams);
+-            const row = try o.host.alloc(u16, hidden);
+-            defer o.host.free(row);
++            // Every row and stream is staged on the host and written once.
++            const staged = try o.host.alloc(u16, tokens.len * streams * hidden);
++            defer o.host.free(staged);
+             for (tokens, 0..) |token, r| {
+-                try o.model.weights.lookup(o.model.embedding, token, row, o.problem);
+-                for (0..streams) |s| try o.scratch.backend.write(h.buffer, h.offset + (r * streams + s) * hidden * 2, std.mem.sliceAsBytes(row));
++                const first = staged[r * streams * hidden ..][0..hidden];
++                try o.model.weights.lookup(o.model.embedding, token, first, o.problem);
++                for (1..streams) |s| @memcpy(staged[(r * streams + s) * hidden ..][0..hidden], first);
+             }
++            try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(staged));
+             try o.note(null, "", "embed", h);
+             o.hidden = h;
+             o.layer_mark = o.scratch.used;
+@@ -111,7 +114,10 @@ pub fn Ops(comptime G: type) type {
+             return h;
+         }
+         pub fn denseProject(o: *Self, layer: usize, p: graph.Projection, x: Tensor) !Tensor {
+-            const d = o.model.layers[layer].dense;
++            const d = switch (o.model.layers[layer].feed) {
++                .dense => |d| d,
++                .routed => return error.Qwen4RoutedLayer,
++            };
+             const out = try o.project(switch (p) {
+                 .gate => d.gate,
+                 .value => d.up,
+@@ -136,6 +142,12 @@ pub fn Ops(comptime G: type) type {
+             const mark = o.scratch.used;
+             var col: usize = 0;
+             for (matrices) |m| {
++                if (@hasDecl(G, "projectInto") and o.gpu.projectsInto(m)) {
++                    if (x.width != m.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
++                    try o.gpu.projectInto(m, x, out, col);
++                    col += @intCast(m.params.n);
++                    continue;
++                }
+                 const y = try o.project(m, x);
+                 for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
+                 col += y.width;
+@@ -233,23 +245,45 @@ pub fn Ops(comptime G: type) type {
+             @memset(tail, @intCast(c.ple_eos));
+             const kept = @min(tail.len, history.len);
+             @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
+-            const row = try o.host.alloc(u16, width);
+-            defer o.host.free(row);
++            // A segment's rows are staged on the host and written once.
++            const staged = try o.host.alloc(u16, tokens.len * c.ple_dim);
++            defer o.host.free(staged);
++            var name: [320]u8 = undefined;
+             for (tokens, 0..) |token, r| {
+                 try w.policy.step(tail, token, ids);
+                 for (ids, 0..) |id, j| {
+-                    try o.model.weights.lookup(w.table, id, row, o.problem);
+-                    try o.scratch.backend.write(embedding.buffer, embedding.offset + ((r + offset) * c.ple_dim + j * width) * 2, std.mem.sliceAsBytes(row));
++                    const row = staged[r * c.ple_dim + j * width ..][0..width];
++                    if (w.per_head) {
++                        try o.model.weights.lookup(try std.fmt.bufPrint(&name, "{s}.{d}", .{ w.table, j }), id - w.policy.offsets[j], row, o.problem);
++                    } else try o.model.weights.lookup(w.table, id, row, o.problem);
+                 }
+             }
++            try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(staged));
+         }
+         pub fn head(o: *Self, x: Tensor) !Tensor {
+             const y = try o.project(o.model.head, x);
+             try o.note(null, "", "head", y);
+             return y;
+         }
+-        pub fn routed(_: *Self, _: usize, _: Tensor) !Tensor {
+-            return error.Qwen4RoutedLayer;
++        /// The shared expert runs as a dense feed-forward; the routed kernel adds it under its sigmoid gate.
++        pub fn routed(o: *Self, layer: usize, x: Tensor) !Tensor {
++            const r = switch (o.model.layers[layer].feed) {
++                .routed => |r| r,
++                .dense => return error.Qwen4LayerKind,
++            };
++            const c = o.model.c;
++            if (x.width != c.hidden or x.kind != .bf16) return error.Qwen4ProjectionShape;
++            const shared_gate = try o.project(r.shared_gate, x);
++            const shared = try o.project(r.shared.down, try o.swiglu(try o.project(r.shared.gate, x), try o.project(r.shared.up, x)));
++            const logits = try o.scratch.take(x.rows, c.experts, .f32);
++            const ids = try o.scratch.take(x.rows, c.topk, .f32);
++            const weights = try o.scratch.take(x.rows, c.topk, .f32);
++            const act = try o.take(x.rows * c.topk, c.expert_width);
++            const y = try o.take(x.rows, c.hidden);
++            try o.gpu.routed(r, x, logits, ids, weights, act, shared, shared_gate, y);
++            try o.note(layer, "mlp", "router", logits);
++            try o.note(layer, "mlp", "output", y);
++            return y;
+         }
+         /// Every boundary writes the persistent residual in place before temporary ranges can be reused.
+         pub fn finishLayer(o: *Self, h: Tensor) !void {
+diff --git a/zig/src/families/qwen4/graph.zig b/zig/src/families/qwen4/graph.zig
+index c8144e68..dc821233 100644
+--- a/zig/src/families/qwen4/graph.zig
++++ b/zig/src/families/qwen4/graph.zig
+@@ -1,4 +1,4 @@
+-//! Dense Qwen4 adapts to the shared Flash Next graph without a private scheduler.
++//! Dense and routed Qwen4 adapt to the shared Flash Next graph without a private scheduler.
+ const cfg = @import("config.zig");
+ const shared = @import("hybrid_graph");
+ pub const Layer = shared.Layer;
+@@ -11,14 +11,14 @@ pub fn layers(c: *const cfg.Config, out: []Layer) ![]const Layer {
+             .indexed_attention => .indexed_attention,
+         },
+         .ple = c.ple[i],
+-        .feed_forward = .dense,
++        .feed_forward = if (c.experts > 0) .routed else .dense,
+     };
+     return out[0..c.layers];
+ }
+ pub fn geometry(c: *const cfg.Config, ls: []const Layer) !shared.Geometry {
+     if (ls.len != c.layers) return error.WrongLayerLayout;
+     for (ls, 0..) |l, i| {
+-        if (l.feed_forward != .dense) return error.RoutedQwen4Layer;
++        if ((l.feed_forward == .routed) != (c.experts > 0)) return error.RoutedQwen4Layer;
+         const kind: shared.Kind = if (c.kinds[i] == .linear_attention) .linear_attention else .indexed_attention;
+         if (l.kind != kind or l.ple != c.ple[i]) return error.WrongLayerLayout;
+     }
+diff --git a/zig/src/families/qwen4/metal_affine6.zig b/zig/src/families/qwen4/metal_affine6.zig
+new file mode 100644
+index 00000000..c3b5348b
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_affine6.zig
+@@ -0,0 +1,67 @@
++//! MLX 6-bit affine projections on Metal: 16-code chunks a lane, written at a caller's row stride and column.
++const std = @import("std");
++const wo = @import("core").weight_only;
++pub const header = @embedFile("../../../kernels/metal/core/affine6.h");
++pub const marker = "// TF_AFFINE6_HEADER";
++pub const Params = extern struct { rows: c_int, n: c_int, k: c_int, x_stride: c_int, out_stride: c_int, out_offset: c_int, scale_kind: c_int, group_shift: c_int };
++pub fn source(a: std.mem.Allocator) ![]u8 {
++    const wrapper = @embedFile("../../../kernels/metal/core/affine6_rows.metal");
++    if (std.mem.count(u8, wrapper, marker) != 1) return error.Qwen4Affine6Source;
++    return std.mem.replaceOwned(u8, a, wrapper, marker, header);
++}
++/// True for a stored projection these kernels read: 6-bit codes in whole 16-code chunks under 32/64/128 groups.
++pub fn serves(p: wo.Params) bool {
++    return p.format == .mlx6 and @mod(p.k, 64) == 0 and (p.group == 32 or p.group == 64 or p.group == 128);
++}
++pub fn groupShift(p: wo.Params) c_int {
++    return @intCast(std.math.log2_int(u32, @intCast(p.group)));
++}
++pub fn Kernels(comptime metal: type) type {
++    return struct {
++        const Self = @This();
++        pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
++        device: metal.Device,
++        pipe: metal.Pipeline,
++        pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
++            const text = try source(a);
++            defer a.free(text);
++            const lib = try metal.Library.fromSource(device, text, metal.CompileOptions.mlx());
++            defer lib.deinit();
++            const pipe = try metal.Pipeline.init(device, lib, "tf_affine6_rows", false);
++            errdefer pipe.deinit();
++            if (pipe.maxThreads() < 128 or pipe.simdWidth() != 32) return error.Qwen4Affine6Threads;
++            return .{ .device = device, .pipe = pipe };
++        }
++        /// The owner drains its queue before releasing a pipeline referenced by earlier encoders.
++        pub fn deinit(k: *Self) void {
++            k.pipe.deinit();
++            k.* = undefined;
++        }
++        fn need(v: View, bytes: usize, alignment: usize) !void {
++            if (v.offset > v.buffer.length() or v.len > v.buffer.length() - v.offset or v.len < bytes or v.offset % alignment != 0) return error.Qwen4Affine6Buffer;
++        }
++        /// `stored`: one output row count and input width; x rows are `x_stride` apart, outputs land at
++        /// `out[row * out_stride + out_offset + col]`.
++        pub fn encode(k: *const Self, e: metal.ComputeEncoder, stored: wo.Params, rows: usize, x: View, x_stride: usize, w: View, s: View, b: View, out: View, out_stride: usize, out_offset: usize) !void {
++            if (e.deviceId() != k.device.id) return error.Qwen4Affine6Context;
++            if (!serves(stored) or rows == 0 or rows > 128) return error.Qwen4Affine6Shape;
++            const n: usize = @intCast(stored.n);
++            const width: usize = @intCast(stored.k);
++            if (x_stride < width or out_offset > out_stride or n > out_stride - out_offset) return error.Qwen4Affine6Shape;
++            var one = stored;
++            one.rows = 1;
++            const sizes = try wo.validate(one);
++            try need(x, ((rows - 1) * x_stride + width) * 2, 2);
++            try need(w, sizes.weight, 4);
++            try need(s, sizes.scales, if (stored.scale_kind == .f32) 4 else 2);
++            try need(b, sizes.biases, if (stored.scale_kind == .f32) 4 else 2);
++            try need(out, ((rows - 1) * out_stride + out_offset + n) * 2, 2);
++            const p: Params = .{ .rows = @intCast(rows), .n = stored.n, .k = stored.k, .x_stride = @intCast(x_stride), .out_stride = @intCast(out_stride), .out_offset = @intCast(out_offset), .scale_kind = @backingInt(stored.scale_kind), .group_shift = groupShift(stored) };
++            e.setPipeline(k.pipe);
++            for ([_]View{ x, w, s, b, out }, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
++            e.setBytes(std.mem.asBytes(&p), 5);
++            e.dispatchGroups(metal.Size.of((n + 3) / 4, rows, 1), metal.Size.of(128, 1, 1));
++            e.barrier();
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index 1d8bb568..62c317b6 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -14,6 +14,9 @@ pub fn Gpu(comptime M: type) type {
+     const Gdn = @import("metal_gdn.zig").Kernels(M);
+     const Attention = @import("metal_attention.zig").Kernels(M);
+     const Ple = @import("metal_ple.zig").Kernels(M);
++    const Routed = @import("metal_routed.zig").Kernels(M);
++    const affine6 = @import("metal_affine6.zig");
++    const Affine6 = affine6.Kernels(M);
+     return struct {
+         const Self = @This();
+         pub const Storage = B;
+@@ -28,6 +31,8 @@ pub fn Gpu(comptime M: type) type {
+         gdn: ?Gdn = null,
+         attention: ?Attention = null,
+         lexical: ?Ple = null,
++        experts: ?Routed = null,
++        chunked: ?Affine6 = null,
+         rope: ?M.Buffer = null,
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, rounding: core.hc_pointwise.Rounding) !Self {
+@@ -66,10 +71,12 @@ pub fn Gpu(comptime M: type) type {
+                 out.rope = try b.upload(std.mem.sliceAsBytes(table));
+             }
+             if (c.ple_count > 0) out.lexical = try Ple.load(a, b.device, c);
++            if (c.experts > 0) out.experts = try Routed.load(a, b.device);
++            if (c.quant.default.format == .mlx6) out.chunked = try Affine6.load(a, b.device);
+             return out;
+         }
+         fn drop(g: *Self) void {
+-            inline for (.{ "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
++            inline for (.{ "chunked", "experts", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+             if (g.rope) |b| g.backend.release(b);
+             g.* = undefined;
+         }
+@@ -99,10 +106,49 @@ pub fn Gpu(comptime M: type) type {
+             return .{ .buffer = b, .len = b.length() };
+         }
+         pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
++            if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
++            if (g.chunked != null and affine6.serves(w.params)) return g.projectInto(w, x, y, 0);
+             var p = w.params;
+             p.rows = @intCast(x.rows);
+-            if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+-            try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y));
++            const at = w.offsets();
++            try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), from(Projection.View, w.weight, at[0]), from(Projection.View, w.scales, at[1]), from(Projection.View, w.biases, at[2]), try view(Projection.View, y));
++        }
++        /// True when `projectInto` can write this projection straight into a wider row.
++        pub fn projectsInto(g: *const Self, w: Model.Matrix) bool {
++            return g.chunked != null and affine6.serves(w.params);
++        }
++        /// y[row, column ..][0..n] = W x[row]: a projection written inside a wider tensor's rows, with no copy.
++        pub fn projectInto(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor, column: usize) !void {
++            if (y.rows != x.rows or x.kind != .bf16 or y.kind != .bf16) return error.Qwen4ProjectionShape;
++            const at = w.offsets();
++            try g.chunked.?.encode(try g.encoder(), w.params, x.rows, try view(Affine6.View, x), x.width, from(Affine6.View, w.weight, at[0]), from(Affine6.View, w.scales, at[1]), from(Affine6.View, w.biases, at[2]), try view(Affine6.View, y), y.width, column);
++        }
++        /// A stored buffer from a row's byte offset to its end; the dummy of an unused table stays whole.
++        fn from(comptime V: type, b: M.Buffer, offset: usize) V {
++            const at = @min(offset, b.length());
++            return .{ .buffer = b, .offset = at, .len = b.length() - at };
++        }
++        fn stored(w: Model.Matrix) Routed.Stored {
++            const at = w.offsets();
++            return .{ .views = .{ from(Routed.View, w.weight, at[0]), from(Routed.View, w.scales, at[1]), from(Routed.View, w.biases, at[2]) }, .params = w.params };
++        }
++        pub fn routed(g: *Self, r: Model.Routed, x: Tensor, logits: Tensor, ids: Tensor, weights: Tensor, act: Tensor, shared: Tensor, shared_gate: Tensor, y: Tensor) !void {
++            const c = g.c;
++            try g.experts.?.encode(try g.encoder(), .{
++                .p = .{ .rows = @intCast(x.rows), .experts = @intCast(c.experts), .topk = @intCast(c.topk), .width = @intCast(c.expert_width), .hidden = @intCast(c.hidden) },
++                .x = try view(Routed.View, x),
++                .logits = try view(Routed.View, logits),
++                .ids = try view(Routed.View, ids),
++                .weights = try view(Routed.View, weights),
++                .act = try view(Routed.View, act),
++                .shared = try view(Routed.View, shared),
++                .shared_gate = try view(Routed.View, shared_gate),
++                .y = try view(Routed.View, y),
++                .router = stored(r.router),
++                .gate = stored(r.gate),
++                .up = stored(r.up),
++                .down = stored(r.down),
++            });
+         }
+         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
+             if (!n.prepared) return error.Qwen4NormNotPrepared;
+diff --git a/zig/src/families/qwen4/metal_routed.zig b/zig/src/families/qwen4/metal_routed.zig
+new file mode 100644
+index 00000000..6072ccdf
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_routed.zig
+@@ -0,0 +1,140 @@
++//! Routed experts on Metal: stored-format gate/up/down products of the picked experts, with the shared expert.
++const std = @import("std");
++const wo = @import("core").weight_only;
++const affine6 = @import("metal_affine6.zig");
++pub const names = [_][]const u8{ "tf_routed_logits", "tf_routed_pick", "tf_routed_gate_up", "tf_routed_down", "tf_routed6_gate_up", "tf_routed6_down" };
++pub const Params = extern struct { rows: c_int, experts: c_int, topk: c_int, width: c_int, hidden: c_int, group_shift: c_int = 0, reserved1: c_int = 0, reserved2: c_int = 0 };
++pub fn source(a: std.mem.Allocator) ![]u8 {
++    const marker = "// TF_WEIGHT_ONLY_HEADER";
++    const wrapper = @embedFile("../../../kernels/metal/core/routed_rows.metal");
++    if (std.mem.count(u8, wrapper, marker) != 1) return error.Qwen4RoutedSource;
++    if (std.mem.count(u8, wrapper, affine6.marker) != 1) return error.Qwen4RoutedSource;
++    const text = try std.mem.replaceOwned(u8, a, wrapper, marker, @embedFile("../../../kernels/metal/core/weight_only.h"));
++    defer a.free(text);
++    return std.mem.replaceOwned(u8, a, text, affine6.marker, affine6.header);
++}
++pub fn Kernels(comptime metal: type) type {
++    return struct {
++        const Self = @This();
++        pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
++        /// A stored projection: weight, scales and biases at the offsets of its first row.
++        pub const Stored = struct { views: [3]View, params: wo.Params };
++        device: metal.Device,
++        pipes: [names.len]metal.Pipeline = undefined,
++        count: usize = 0,
++        pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
++            const text = try source(a);
++            defer a.free(text);
++            const lib = try metal.Library.fromSource(device, text, metal.CompileOptions.mlx());
++            defer lib.deinit();
++            var out: Self = .{ .device = device };
++            errdefer out.deinit();
++            for (names, 0..) |name, i| {
++                const pipe = try metal.Pipeline.init(device, lib, name, false);
++                out.pipes[out.count] = pipe;
++                out.count += 1;
++                if (pipe.simdWidth() != 32 or pipe.maxThreads() < @as(usize, if (i == 1) 32 else 128)) return error.Qwen4RoutedThreads;
++            }
++            return out;
++        }
++        /// The owner drains its queue before releasing pipelines referenced by earlier encoders.
++        pub fn deinit(k: *Self) void {
++            for (k.pipes[0..k.count]) |pipe| pipe.deinit();
++            k.* = undefined;
++        }
++        fn need(v: View, bytes: usize) !void {
++            if (v.offset > v.buffer.length() or v.len > v.buffer.length() - v.offset or v.len < bytes) return error.Qwen4RoutedBuffer;
++        }
++        fn stored(m: Stored, n: usize, k: usize) !wo.Params {
++            if (m.params.n != n or m.params.k != k) return error.Qwen4RoutedShape;
++            const sizes = try wo.validate(m.params);
++            for (m.views, [_]usize{ sizes.weight, sizes.scales, sizes.biases }) |v, bytes| try need(v, bytes);
++            return m.params;
++        }
++        pub const Call = struct {
++            p: Params,
++            /// x [rows, hidden] BF16; logits [rows, experts], ids and weights [rows, topk] of 4 bytes each.
++            x: View,
++            logits: View,
++            ids: View,
++            weights: View,
++            /// act [rows * topk, width], shared [rows, hidden], shared_gate [rows, 1] and y [rows, hidden], BF16.
++            act: View,
++            shared: View,
++            shared_gate: View,
++            y: View,
++            router: Stored,
++            gate: Stored,
++            up: Stored,
++            down: Stored,
++        };
++        pub fn encode(k: *const Self, e: metal.ComputeEncoder, c: Call) !void {
++            if (e.deviceId() != k.device.id) return error.Qwen4RoutedContext;
++            var p = c.p;
++            if (p.rows < 1 or p.rows > 128 or p.topk < 1 or p.topk > 16 or p.topk > p.experts or @mod(p.experts, 32) != 0 or p.experts > 1024 or p.width < 1 or p.hidden < 1) return error.Qwen4RoutedShape;
++            const rows: usize = @intCast(p.rows);
++            const experts: usize = @intCast(p.experts);
++            const topk: usize = @intCast(p.topk);
++            const width: usize = @intCast(p.width);
++            const hidden: usize = @intCast(p.hidden);
++            try need(c.x, rows * hidden * 2);
++            try need(c.logits, rows * experts * 4);
++            try need(c.ids, rows * topk * 4);
++            try need(c.weights, rows * topk * 4);
++            try need(c.act, rows * topk * width * 2);
++            try need(c.shared, rows * hidden * 2);
++            try need(c.shared_gate, rows * 2);
++            try need(c.y, rows * hidden * 2);
++            var router = try stored(c.router, experts, hidden);
++            var gate = try stored(c.gate, experts * width, hidden);
++            const up = try stored(c.up, experts * width, hidden);
++            var down = try stored(c.down, experts * hidden, width);
++            if (up.format != gate.format or up.group != gate.group or up.scale_kind != gate.scale_kind or up.global_scale != gate.global_scale) return error.Qwen4RoutedShape;
++            router.rows = p.rows;
++            gate.rows = p.rows;
++            down.rows = p.rows;
++            // 6-bit experts take the chunked kernels; every other stored format the weight-only ones.
++            const fast = affine6.serves(gate) and affine6.serves(down) and gate.group == down.group and down.scale_kind == gate.scale_kind;
++            if (fast) {
++                p.group_shift = affine6.groupShift(gate);
++                for ([_]View{ c.gate.views[0], c.up.views[0], c.down.views[0] }) |v| if (v.offset % 4 != 0) return error.Qwen4RoutedBuffer;
++            }
++            const tg = metal.Size.of(128, 1, 1);
++            e.setPipeline(k.pipes[0]);
++            bind(e, 0, c.x);
++            for (c.router.views, 1..) |v, i| bind(e, i, v);
++            bind(e, 4, c.logits);
++            e.setBytes(std.mem.asBytes(&router), 5);
++            e.dispatchGroups(metal.Size.of((experts + 3) / 4, rows, 1), tg);
++            e.barrier();
++            e.setPipeline(k.pipes[1]);
++            for ([_]View{ c.logits, c.ids, c.weights }, 0..) |v, i| bind(e, i, v);
++            e.setBytes(std.mem.asBytes(&p), 3);
++            e.dispatchThreads(metal.Size.of(32, rows, 1), metal.Size.of(32, 1, 1));
++            e.barrier();
++            e.setPipeline(k.pipes[if (fast) 4 else 2]);
++            bind(e, 0, c.x);
++            bind(e, 1, c.ids);
++            for (c.gate.views, 2..) |v, i| bind(e, i, v);
++            for (c.up.views, 5..) |v, i| bind(e, i, v);
++            bind(e, 8, c.act);
++            e.setBytes(std.mem.asBytes(&gate), 9);
++            e.setBytes(std.mem.asBytes(&p), 10);
++            e.dispatchGroups(metal.Size.of((width + 3) / 4, rows * topk, 1), tg);
++            e.barrier();
++            e.setPipeline(k.pipes[if (fast) 5 else 3]);
++            for ([_]View{ c.act, c.ids, c.weights }, 0..) |v, i| bind(e, i, v);
++            for (c.down.views, 3..) |v, i| bind(e, i, v);
++            bind(e, 6, c.shared);
++            bind(e, 7, c.shared_gate);
++            bind(e, 8, c.y);
++            e.setBytes(std.mem.asBytes(&down), 9);
++            e.setBytes(std.mem.asBytes(&p), 10);
++            e.dispatchGroups(metal.Size.of((hidden + 3) / 4, rows, 1), tg);
++            e.barrier();
++        }
++        fn bind(e: metal.ComputeEncoder, slot: usize, v: View) void {
++            e.setBuffer(v.buffer, v.offset, slot);
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/model.zig b/zig/src/families/qwen4/model.zig
+index 821cd82e..187fe515 100644
+--- a/zig/src/families/qwen4/model.zig
++++ b/zig/src/families/qwen4/model.zig
+@@ -10,10 +10,14 @@ pub fn Model(comptime B: type) type {
+         pub const Norm = struct { buffer: B.Buffer, centered: bool, prepared: bool = true, mid_bf16: bool = true };
+         pub const Hc = struct { norm: Norm, down: Matrix, up: Matrix, inject: ?Matrix };
+         pub const Dense = struct { gate: Matrix, up: Matrix, down: Matrix };
++        /// Stacked expert projections are one matrix of `experts` equal row blocks; the router ranks them.
++        pub const Routed = struct { router: Matrix, gate: Matrix, up: Matrix, down: Matrix, shared: Dense, shared_gate: Matrix };
++        pub const Feed = union(enum) { dense: Dense, routed: Routed };
+         pub const Linear = struct { qkv: Matrix, z: Matrix, a: Matrix, b: Matrix, out: Matrix, conv: B.Buffer, conv_bf16: bool, alog: B.Buffer, dt: B.Buffer, norm: Norm };
+         pub const Indexed = struct { q: Matrix, k: Matrix, v: Matrix, out: Matrix, index: Matrix, qn: Norm, kn: Norm, iqn: Norm, ikn: Norm };
+-        pub const Ple = struct { key: Matrix, value: Matrix, key_norm: Norm, query_norm: Norm, conv_norm: Norm, conv: B.Buffer, table: []const u8, policy: ngram.View };
+-        pub const Layer = struct { attention: Hc, mlp: Hc, dense: Dense, mixer: union(enum) { linear: Linear, indexed: Indexed }, ple: ?Ple };
++        /// `per_head`: one stored table a hash head, named `{table}.{head}` and indexed without the head's offset.
++        pub const Ple = struct { key: Matrix, value: Matrix, key_norm: Norm, query_norm: Norm, conv_norm: Norm, conv: B.Buffer, table: []const u8, per_head: bool, policy: ngram.View };
++        pub const Layer = struct { attention: Hc, mlp: Hc, feed: Feed, mixer: union(enum) { linear: Linear, indexed: Indexed }, ple: ?Ple };
+         storage: std.heap.ArenaAllocator,
+         weights: *Weights,
+         c: *const cfg.Config,
+@@ -35,7 +39,7 @@ pub fn Model(comptime B: type) type {
+                 layer.* = .{
+                     .attention = try loader.hc(try loader.name("{s}.attn_hyper_connection", .{stem}), true),
+                     .mlp = try loader.hc(try loader.name("{s}.mlp_hyper_connection", .{stem}), true),
+-                    .dense = .{ .gate = try loader.matrix(stem, "mlp.gate_proj", c.intermediate, c.hidden), .up = try loader.matrix(stem, "mlp.up_proj", c.intermediate, c.hidden), .down = try loader.matrix(stem, "mlp.down_proj", c.hidden, c.intermediate) },
++                    .feed = if (c.experts > 0) .{ .routed = try loader.routed(stem) } else .{ .dense = try loader.dense(stem, "mlp", c.intermediate) },
+                     .mixer = switch (c.kinds[i]) {
+                         .linear_attention => .{ .linear = try loader.linear(stem) },
+                         .indexed_attention => .{ .indexed = try loader.indexed(stem) },
+@@ -82,8 +86,30 @@ pub fn Model(comptime B: type) type {
+                 const key = try l.join(stem, tail);
+                 return .{ .buffer = try l.vector(stem, tail), .centered = centered and l.w.c.norm_weights == .hf_gamma, .mid_bf16 = (try l.w.reader.get(key)).dtype == .bf16 };
+             }
++            fn dense(l: *Loader, layer: []const u8, tail: []const u8, width: usize) !Dense {
++                const c = l.w.c;
++                const stem = try l.join(layer, tail);
++                return .{ .gate = try l.matrix(stem, "gate_proj", width, c.hidden), .up = try l.matrix(stem, "up_proj", width, c.hidden), .down = try l.matrix(stem, "down_proj", c.hidden, width) };
++            }
++            fn routed(l: *Loader, layer: []const u8) !Routed {
++                const c = l.w.c;
++                const stem = try l.join(layer, "mlp");
++                return .{
++                    .router = try l.matrix(stem, "gate", c.experts, c.hidden),
++                    .gate = try l.matrix(stem, "switch_mlp.gate_proj", c.experts * c.expert_width, c.hidden),
++                    .up = try l.matrix(stem, "switch_mlp.up_proj", c.experts * c.expert_width, c.hidden),
++                    .down = try l.matrix(stem, "switch_mlp.down_proj", c.experts * c.hidden, c.expert_width),
++                    .shared = try l.dense(stem, "shared_expert", c.shared_width),
++                    .shared_gate = try l.matrix(stem, "shared_expert_gate", 1, c.hidden),
++                };
++            }
+             fn hc(l: *Loader, stem: []const u8, inject: bool) !Hc {
+                 const c = l.w.c;
++                if (l.w.reader.namespace == .lm and inject) {
++                    // The block inject is the merged mix down's last `streams` rows.
++                    const merged = try l.matrix(stem, "input_mix_weight_down", c.lowrank + c.streams, c.wide());
++                    return .{ .norm = try l.norm(stem, "hc_norm.weight", true), .down = try merged.rows(0, c.lowrank), .up = try l.matrix(stem, "input_mix_weight_up", c.wide(), c.lowrank), .inject = try merged.rows(c.lowrank, c.streams) };
++                }
+                 return .{ .norm = try l.norm(stem, "hc_norm.weight", true), .down = try l.matrix(stem, "input_mix_weight_down", c.lowrank, c.wide()), .up = try l.matrix(stem, "input_mix_weight_up", c.wide(), c.lowrank), .inject = if (inject) try l.matrix(stem, "block_inject_weight", c.streams, c.wide()) else null };
+             }
+             fn linear(l: *Loader, layer: []const u8) !Linear {
+@@ -129,6 +155,7 @@ pub fn Model(comptime B: type) type {
+                     .conv_norm = try l.norm(stem, "norm_conv.weight", true),
+                     .conv = try l.vector(stem, "conv1d.weight"),
+                     .table = try l.join(stem, "ple_embedding.ngram_embedding"),
++                    .per_head = l.w.reader.namespace == .lm,
+                     .policy = policy.view(),
+                 };
+             }
+diff --git a/zig/src/families/qwen4/native_admission.zig b/zig/src/families/qwen4/native_admission.zig
+index 4a21dc01..6f7a2877 100644
+--- a/zig/src/families/qwen4/native_admission.zig
++++ b/zig/src/families/qwen4/native_admission.zig
+@@ -18,6 +18,18 @@ pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geome
+     }
+     return g;
+ }
++/// True for a routed config.json whose text geometry is not the replay engine's recorded 2560 x 48.
++pub fn runtimeRouted(a: std.mem.Allocator, text: []const u8) bool {
++    var doc = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch return false;
++    defer doc.deinit();
++    if (doc.value != .object) return false;
++    const root = doc.value.object;
++    const body = if (root.get("text_config")) |v| (if (v == .object) v.object else return false) else root;
++    const hidden = body.get("hidden_size") orelse return false;
++    const layers = body.get("num_hidden_layers") orelse return false;
++    if (hidden != .integer or layers != .integer or body.get("num_experts") == null) return false;
++    return hidden.integer != 2560 or layers.integer != 48;
++}
+ pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null };
+ pub const Plan = struct {
+     rows: usize,
+@@ -35,7 +47,7 @@ pub const Plan = struct {
+         const rows = @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
+         // Temporary tensors are bounded for one layer; finishLayer reuses them only after its residual write.
+         var columns = try std.math.mul(usize, c.wide(), 64);
+-        for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth() }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
++        for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth(), c.topk * c.expert_width, c.shared_width, c.experts }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
+         columns = try std.math.add(usize, columns, c.vocab);
+         var scratch = try std.math.mul(usize, try std.math.mul(usize, rows, columns), 2);
+         if (c.ple_count > 0) {
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index ad8543d1..d20d5775 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -1,7 +1,7 @@
+ //! Both device factories serve one native forward owner through the existing lane host and prompt-cache store.
+ const std = @import("std");
+ const cfg = @import("config.zig");
+-pub const formats: []const []const u8 = &.{ "bf16", "mlx-q4g32", "mlx-q4g64", "mlx-q4g128", "mlx-q8g32", "mlx-q8g64", "mlx-q8g128", "modelopt-fp8", "modelopt-nvfp4" };
++pub const formats: []const []const u8 = &.{ "bf16", "mlx-q4g32", "mlx-q4g64", "mlx-q4g128", "mlx-q8g32", "mlx-q8g64", "mlx-q8g128", "mlx-q6g32", "mlx-q6g64", "mlx-q6g128", "modelopt-fp8", "modelopt-nvfp4" };
+ pub fn refusal(o: anytype) ?[]const u8 {
+     if (o.tp != 1 or o.rank != 0) return "Qwen4: --tp and --rank need the single-device path (1 and 0)";
+     if (o.vision != null) return "Qwen4: --vision needs a published dense image schema";
+diff --git a/zig/src/families/qwen4/quant.zig b/zig/src/families/qwen4/quant.zig
+index ec02e5e1..a68a3a8f 100644
+--- a/zig/src/families/qwen4/quant.zig
++++ b/zig/src/families/qwen4/quant.zig
+@@ -2,7 +2,16 @@
+ const std = @import("std");
+ const f = @import("fields.zig");
+ const keys = @import("core").quant.keys;
+-pub const Format = enum { bf16, mlx4, mlx8, fp8, nvfp4 };
++pub const Format = enum { bf16, mlx4, mlx8, fp8, nvfp4, mlx6 };
++/// The stored code width of an MLX affine format, else null.
++pub fn affineBits(format: Format) ?usize {
++    return switch (format) {
++        .mlx4 => 4,
++        .mlx6 => 6,
++        .mlx8 => 8,
++        else => null,
++    };
++}
+ pub const Recipe = struct { format: Format = .bf16, group: usize = 0 };
+ pub const Config = struct {
+     block: f.Object = .empty,
+@@ -56,11 +65,11 @@ pub const Config = struct {
+ };
+ fn mlx(o: f.Object, default_bits: ?usize, p: *f.Problem) !Recipe {
+     const bits = if (o.get("bits") != null) try f.int(o, "bits", p) else default_bits orelse return p.reject("quantization.bits");
+-    if (bits != 4 and bits != 8) return p.reject("quantization.bits");
++    if (bits != 4 and bits != 6 and bits != 8) return p.reject("quantization.bits");
+     const group = try f.natural(o, "group_size", 64, p);
+     if (group != 32 and group != 64 and group != 128) return p.reject("quantization.group_size");
+     if (o.get("mode")) |v| if (v != .null and !f.word(v, "") and !f.word(v, "affine")) return p.reject("quantization.mode");
+-    return .{ .format = if (bits == 4) .mlx4 else .mlx8, .group = group };
++    return .{ .format = if (bits == 4) .mlx4 else if (bits == 6) .mlx6 else .mlx8, .group = group };
+ }
+ fn modelopt(o: f.Object, p: *f.Problem) !Recipe {
+     if (o.get("weight_scale_encoding")) |v| if (!f.word(v, "raw")) return p.reject("weight_scale_encoding");
+@@ -86,7 +95,11 @@ pub fn parse(root: f.Object, text: f.Object, p: *f.Problem) !Config {
+             if (v == .null) continue;
+             const o = try f.object(v, key, p);
+             if (o.count() == 0) continue;
+-            if (block != null) return p.reject("quantization");
++            // mlx-lm writes the same block under both keys; two different declarations stay refused.
++            if (block) |first| {
++                if (!sameValue(.{ .object = first }, v)) return p.reject("quantization");
++                continue;
++            }
+             block = o;
+         };
+     }
+@@ -112,6 +125,28 @@ pub fn parse(root: f.Object, text: f.Object, p: *f.Problem) !Config {
+     return .{ .block = o, .mode = .modelopt, .default = try modelopt(o, p) };
+ }
+ 
++fn sameValue(a: std.json.Value, b: std.json.Value) bool {
++    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
++    return switch (a) {
++        .null => true,
++        .bool => |x| x == b.bool,
++        .integer => |x| x == b.integer,
++        .float => |x| x == b.float,
++        .number_string => |x| std.mem.eql(u8, x, b.number_string),
++        .string => |x| std.mem.eql(u8, x, b.string),
++        .array => |x| blk: {
++            if (x.items.len != b.array.items.len) break :blk false;
++            for (x.items, b.array.items) |l, r| if (!sameValue(l, r)) break :blk false;
++            break :blk true;
++        },
++        .object => |x| blk: {
++            if (x.count() != b.object.count()) break :blk false;
++            var it = x.iterator();
++            while (it.next()) |e| if (!sameValue(e.value_ptr.*, b.object.get(e.key_ptr.*) orelse break :blk false)) break :blk false;
++            break :blk true;
++        },
++    };
++}
+ fn perModule(o: f.Object, p: *f.Problem) !Recipe {
+     try f.known(o, &.{ "quant_algo", "group_size", "weight_scale_encoding" }, p);
+     return modelopt(o, p);
+diff --git a/zig/src/families/qwen4/reader.zig b/zig/src/families/qwen4/reader.zig
+index 3caf69e7..21da2b74 100644
+--- a/zig/src/families/qwen4/reader.zig
++++ b/zig/src/families/qwen4/reader.zig
+@@ -53,6 +53,8 @@ pub const Reader = struct {
+                 if (!std.math.isFinite(value)) return p.reject(name);
+             }
+         }
++        // mlx-lm drops the stored hash constants after checking them at conversion; the config rebuilds them.
++        if (r.namespace == .lm) return;
+         var ordinal: usize = 0;
+         for (0..c.layers) |layer| if (c.ple[layer]) {
+             var b: [256]u8 = undefined;
+@@ -81,6 +83,13 @@ pub const Reader = struct {
+ pub fn normPolicy(ns: weights.Namespace, c: *const cfg.Config, p: *cfg.Problem) !void {
+     // The supplied HF model defines gamma. A converted MLX namespace does not establish its exporter's norm rule.
+     if (ns == .mlx and !c.norm_explicit) return p.reject("norm_weight_mode");
++    // mlx-lm folds every gamma into its scale when it converts, so a declared gamma contradicts the layout.
++    if (ns == .lm and c.norm_explicit and c.norm_weights != .scale) return p.reject("norm_weight_mode");
++    if (ns != .lm and c.experts > 0) return p.reject("routed experts need the mlx-lm layout");
++}
++/// The norm rule a namespace establishes on its own, applied before any weight is placed.
++pub fn settle(ns: weights.Namespace, c: *cfg.Config) void {
++    if (ns == .lm) c.norm_weights = .scale;
+ }
+ fn integer(t: st.Tensor, i: usize) i64 {
+     return std.mem.readInt(i64, t.bytes[i * 8 ..][0..8], .little);
+@@ -89,10 +98,13 @@ pub fn namespace(header: st.Header, p: *cfg.Problem) !weights.Namespace {
+     var result: ?weights.Namespace = null;
+     var name: [128]u8 = undefined;
+     for (std.enums.values(weights.Namespace)) |ns| {
++        if (ns == .lm) continue;
+         const key = try std.fmt.bufPrint(&name, "{s}embed_tokens.weight", .{ns.prefix()});
+         if (!header.contains(key)) continue;
+         if (result != null) return p.reject("embed_tokens.weight namespace");
+         result = ns;
+     }
++    // mlx-lm shares the causal prefix; it alone merges the block inject under the mix down.
++    if (result == .causal and !header.contains("model.layers.0.attn_hyper_connection.block_inject_weight.weight")) return .lm;
+     return result orelse p.reject("embed_tokens.weight");
+ }
+diff --git a/zig/src/families/qwen4/weights.zig b/zig/src/families/qwen4/weights.zig
+index c1e5b492..f2f456a9 100644
+--- a/zig/src/families/qwen4/weights.zig
++++ b/zig/src/families/qwen4/weights.zig
+@@ -1,4 +1,4 @@
+-//! Shape and format ownership for dense Qwen4. Readers retain the checkpoint's codes and scales.
++//! Shape and format ownership for dense and routed Qwen4. Readers retain the checkpoint's codes and scales.
+ const std = @import("std");
+ const cfg = @import("config.zig");
+ const quant = @import("quant.zig");
+@@ -8,22 +8,29 @@ pub const Namespace = enum {
+     causal,
+     conditional,
+     mlx,
++    /// mlx-lm's conversion: `model.` names, folded norms, the block inject merged under the mix down, one n-gram
++    /// table a head and the routed experts stacked.
++    lm,
+     pub fn prefix(n: Namespace) []const u8 {
+         return switch (n) {
+-            .causal => "model.",
++            .causal, .lm => "model.",
+             .conditional => "model.language_model.",
+             .mlx => "language_model.model.",
+         };
+     }
+ };
+ pub const Shape = struct { rank: u8, dims: [3]usize = @splat(1) };
++/// A projection's outputs and inputs; a stacked tensor [E, n, k] is the matrix [E * n, k] row for row.
++pub fn matrixShape(s: Shape) struct { n: usize, k: usize } {
++    return if (s.rank == 3) .{ .n = s.dims[0] * s.dims[1], .k = s.dims[2] } else .{ .n = s.dims[0], .k = s.dims[1] };
++}
+ pub const Role = enum { matrix, norm, conv, scalar_vector, embedding, integer_vector };
+ pub const Want = struct { role: Role, shape: Shape, recipe: quant.Recipe = .{} };
+ pub const Stats = struct { tensors: usize = 0, matrices: usize = 0 };
+ 
+ /// `sink.take(name, want)` receives every required tensor stem. The sink must finish before names are reused.
+ pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem) !void {
+-    var w = Walker(@TypeOf(sink)){ .c = c, .sink = sink, .p = p };
++    var w = Walker(@TypeOf(sink)){ .c = c, .ns = ns, .sink = sink, .p = p };
+     const pre = ns.prefix();
+     var b: [256]u8 = undefined;
+     try w.matrix(try std.fmt.bufPrint(&b, "{s}embed_tokens", .{pre}), c.vocab, c.hidden, .embedding);
+@@ -35,9 +42,11 @@ pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem)
+         const layer = try std.fmt.bufPrint(&lb, "{s}layers.{d}", .{ pre, i });
+         for ([_][]const u8{ "attn_hyper_connection", "mlp_hyper_connection" }) |part|
+             try w.hc(try std.fmt.bufPrint(&b, "{s}.{s}", .{ layer, part }), true);
+-        try w.proj(layer, "mlp.gate_proj", c.intermediate, c.hidden);
+-        try w.proj(layer, "mlp.up_proj", c.intermediate, c.hidden);
+-        try w.proj(layer, "mlp.down_proj", c.hidden, c.intermediate);
++        if (c.experts > 0) try w.routed(layer) else {
++            try w.proj(layer, "mlp.gate_proj", c.intermediate, c.hidden);
++            try w.proj(layer, "mlp.up_proj", c.intermediate, c.hidden);
++            try w.proj(layer, "mlp.down_proj", c.hidden, c.intermediate);
++        }
+         switch (c.kinds[i]) {
+             .linear_attention => {
+                 try w.proj(layer, "linear_attn.in_proj_qkv", c.convWidth(), c.hidden);
+@@ -45,7 +54,7 @@ pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem)
+                 try w.proj(layer, "linear_attn.in_proj_b", c.value_heads, c.hidden);
+                 try w.proj(layer, "linear_attn.in_proj_a", c.value_heads, c.hidden);
+                 try w.proj(layer, "linear_attn.out_proj", c.hidden, c.valueWidth());
+-                try w.raw(layer, "linear_attn.conv1d.weight", .conv, &.{ c.convWidth(), 1, c.conv });
++                try w.conv(layer, "linear_attn.conv1d.weight", c.convWidth(), c.conv);
+                 try w.raw(layer, "linear_attn.A_log", .scalar_vector, &.{c.value_heads});
+                 try w.raw(layer, "linear_attn.dt_bias", .scalar_vector, &.{c.value_heads});
+                 try w.raw(layer, "linear_attn.norm.weight", .norm, &.{c.value_dim});
+@@ -72,9 +81,32 @@ fn Walker(comptime Sink: type) type {
+     return struct {
+         const W = @This();
+         c: *const cfg.Config,
++        ns: Namespace = .causal,
+         sink: Sink,
+         p: *cfg.Problem,
+         ple_ordinal: usize = 0,
++        /// MLX stores a depthwise kernel as [C, K, 1]; the bytes are those of the reference's [C, 1, K].
++        fn conv(w: *W, stem: []const u8, tail: []const u8, channels: usize, taps: usize) !void {
++            const dims: [3]usize = if (w.ns == .lm) .{ channels, taps, 1 } else .{ channels, 1, taps };
++            try w.raw(stem, tail, .conv, &dims);
++        }
++        /// The router stays BF16 in every published conversion; the experts take the declared weight format.
++        fn routed(w: *W, layer: []const u8) !void {
++            const c = w.c;
++            if (w.ns != .lm) return w.p.reject("routed experts need the mlx-lm layout");
++            var b: [256]u8 = undefined;
++            try w.sink.take(try std.fmt.bufPrint(&b, "{s}.mlp.gate", .{layer}), Want{ .role = .matrix, .shape = .{ .rank = 2, .dims = .{ c.experts, c.hidden, 1 } } });
++            for ([_][]const u8{ "gate_proj", "up_proj" }) |tail| try w.stack(try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp.{s}", .{ layer, tail }), c.expert_width, c.hidden);
++            try w.stack(try std.fmt.bufPrint(&b, "{s}.mlp.switch_mlp.down_proj", .{layer}), c.hidden, c.expert_width);
++            try w.proj(layer, "mlp.shared_expert.gate_proj", c.shared_width, c.hidden);
++            try w.proj(layer, "mlp.shared_expert.up_proj", c.shared_width, c.hidden);
++            try w.proj(layer, "mlp.shared_expert.down_proj", c.hidden, c.shared_width);
++            try w.proj(layer, "mlp.shared_expert_gate", 1, c.hidden);
++        }
++        fn stack(w: *W, name: []const u8, n: usize, k: usize) !void {
++            const recipe = try w.c.quant.of(name, w.p);
++            try w.sink.take(name, Want{ .role = .matrix, .shape = .{ .rank = 3, .dims = .{ w.c.experts, n, k } }, .recipe = recipe });
++        }
+         fn matrix(w: *W, name: []const u8, n: usize, k: usize, role: Role) !void {
+             const recipe = try w.c.quant.of(name, w.p);
+             try w.sink.take(name, Want{ .role = role, .shape = .{ .rank = 2, .dims = .{ n, k, 1 } }, .recipe = recipe });
+@@ -92,9 +124,11 @@ fn Walker(comptime Sink: type) type {
+         fn hc(w: *W, stem: []const u8, inject: bool) !void {
+             const c = w.c;
+             try w.raw(stem, "hc_norm.weight", .norm, &.{c.wide()});
+-            try w.proj(stem, "input_mix_weight_down", c.lowrank, c.wide());
++            // mlx-lm keeps the block inject as the mix down's last `streams` rows.
++            const merged = w.ns == .lm and inject;
++            try w.proj(stem, "input_mix_weight_down", c.lowrank + if (merged) c.streams else 0, c.wide());
+             try w.proj(stem, "input_mix_weight_up", c.wide(), c.lowrank);
+-            if (inject) try w.proj(stem, "block_inject_weight", c.streams, c.wide());
++            if (inject and !merged) try w.proj(stem, "block_inject_weight", c.streams, c.wide());
+         }
+         fn ple(w: *W, stem: []const u8) !void {
+             const c = w.c;
+@@ -104,8 +138,18 @@ fn Walker(comptime Sink: type) type {
+             try w.proj(pre, "value_proj", c.hidden, c.ple_dim);
+             for ([_][]const u8{ "norm_key.weight", "norm_query.weight", "norm_conv.weight" }) |name|
+                 try w.raw(pre, name, .norm, &.{c.wide()});
+-            try w.raw(pre, "conv1d.weight", .conv, &.{ c.wide(), 1, c.ple_conv });
++            try w.conv(pre, "conv1d.weight", c.wide(), c.ple_conv);
+             const heads = (c.ngram - 1) * c.ngram_heads;
++            if (w.ns == .lm) {
++                // One table a head, each a prime row count; the hash constants are rebuilt from the config.
++                var prime: u64 = c.ngram_vocab - 1;
++                for (0..w.ple_ordinal * heads) |_| prime = try ngram.nextPrime(prime);
++                for (0..heads) |h| {
++                    prime = try ngram.nextPrime(prime);
++                    try w.matrix(try std.fmt.bufPrint(&b, "{s}.ple.ple_embedding.ngram_embedding.{d}", .{ stem, h }), @intCast(prime), c.ple_dim / heads, .embedding);
++                }
++                return;
++            }
+             try w.raw(pre, "ple_embedding.layer_multipliers", .integer_vector, &.{c.ngram});
+             try w.raw(pre, "ple_embedding.ngram_heads_vocab_sizes", .integer_vector, &.{heads});
+             try w.raw(pre, "ple_embedding.ngram_heads_offsets", .integer_vector, &.{heads});
+@@ -124,6 +168,9 @@ fn same(e: st.Entry, dtype: st.DType, dims: []const usize) bool {
+     }
+     return e.end >= e.begin and e.end - e.begin == bytes;
+ }
++fn sameLed(e: st.Entry, dtype: st.DType, lead: []const usize, n: usize, k: usize) bool {
++    return if (lead.len == 0) same(e, dtype, &.{ n, k }) else same(e, dtype, &.{ lead[0], n, k });
++}
+ /// Validates stored headers only; does not dequantize, reinterpret, transpose or change the checkpoint.
+ pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void {
+     var b: [320]u8 = undefined;
+@@ -135,20 +182,24 @@ pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void
+             !same(e, .f32, w.shape.dims[0..w.shape.rank])) return p.reject(name);
+         return;
+     }
+-    const n = w.shape.dims[0];
+-    const k = w.shape.dims[1];
++    // A stacked tensor keeps its leading expert axis in the header; only the last axis is stored per format.
++    const stacked = w.shape.rank == 3;
++    if (stacked and w.recipe.format != .bf16 and quant.affineBits(w.recipe.format) == null) return p.reject(name);
++    const n = if (stacked) w.shape.dims[1] else w.shape.dims[0];
++    const k = if (stacked) w.shape.dims[2] else w.shape.dims[1];
++    const lead: []const usize = if (stacked) w.shape.dims[0..1] else &.{};
+     const weight = try std.fmt.bufPrint(&b, "{s}.weight", .{name});
+     const e = map.get(weight) orelse return p.reject(weight);
+     switch (w.recipe.format) {
+-        .bf16 => if (!same(e, .bf16, &.{ n, k })) return p.reject(weight),
+-        .mlx4, .mlx8 => {
+-            const bits: usize = if (w.recipe.format == .mlx4) 4 else 8;
++        .bf16 => if (!sameLed(e, .bf16, lead, n, k)) return p.reject(weight),
++        .mlx4, .mlx8, .mlx6 => {
++            const bits = quant.affineBits(w.recipe.format).?;
+             const g = w.recipe.group;
+-            if (g == 0 or k % g != 0 or k % (32 / bits) != 0 or !same(e, .u32, &.{ n, k / (32 / bits) })) return p.reject(weight);
++            if (g == 0 or k % g != 0 or (k * bits) % 32 != 0 or !sameLed(e, .u32, lead, n, k * bits / 32)) return p.reject(weight);
+             const scale_name = try std.fmt.bufPrint(&b, "{s}.scales", .{name});
+             const s = map.get(scale_name) orelse return p.reject(scale_name);
+             const bias = map.get(try std.fmt.bufPrint(&b, "{s}.biases", .{name})) orelse return p.reject(name);
+-            if ((s.dtype != .bf16 and s.dtype != .f16 and s.dtype != .f32) or !same(s, s.dtype, &.{ n, k / g }) or !same(bias, s.dtype, &.{ n, k / g })) return p.reject(name);
++            if ((s.dtype != .bf16 and s.dtype != .f16 and s.dtype != .f32) or !sameLed(s, s.dtype, lead, n, k / g) or !sameLed(bias, s.dtype, lead, n, k / g)) return p.reject(name);
+         },
+         .fp8 => {
+             if (!same(e, .f8_e4m3, &.{ n, k })) return p.reject(weight);
+@@ -181,6 +232,7 @@ pub fn admit(a: std.mem.Allocator, c: *const cfg.Config, ns: Namespace, map: st.
+ /// What the reference text model never reads: the vision tower beside it and the MTP draft layers.
+ fn unread(c: *const cfg.Config, ns: Namespace, name: []const u8) bool {
+     if (c.vision and ns == .conditional and std.mem.startsWith(u8, name, "model.visual.")) return true;
++    if (c.vision and ns == .lm and std.mem.startsWith(u8, name, "model.vision_tower.")) return true;
+     return c.mtp_layers > 0 and std.mem.startsWith(u8, name, "mtp.");
+ }
+ const HeaderSink = struct {
+@@ -208,7 +260,7 @@ const HeaderSink = struct {
+         var b: [320]u8 = undefined;
+         const tails: []const []const u8 = switch (w.recipe.format) {
+             .bf16 => &.{"weight"},
+-            .mlx4, .mlx8 => &.{ "weight", "scales", "biases" },
++            .mlx4, .mlx8, .mlx6 => &.{ "weight", "scales", "biases" },
+             .fp8 => &.{ "weight", "weight_scale" },
+             .nvfp4 => &.{ "weight", "weight_scale", "weight_scale_2" },
+         };
+diff --git a/zig/src/native/metal.zig b/zig/src/native/metal.zig
+index a847f156..22e34012 100644
+--- a/zig/src/native/metal.zig
++++ b/zig/src/native/metal.zig
+@@ -153,6 +153,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+     if (std.mem.eql(u8, o.model_type, "kimi_k3") or std.mem.eql(u8, o.model_type, "kimi_k31"))
+         return @import("kimi_metal.zig").open(a, gpa, io, o, problem);
+     if (std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text")) return @import("qwen4_metal.zig").open(a, gpa, io, o, problem);
++    if (std.mem.eql(u8, o.model_type, "qwen4_exp") and @import("qwen4_metal.zig").ownsRouted(a, io, o.dir)) return @import("qwen4_metal.zig").open(a, gpa, io, o, problem);
+     if (std.mem.eql(u8, o.model_type, "qwen3")) return @import("qwen3_metal.zig").open(a, gpa, io, o, problem);
+     if (std.mem.eql(u8, o.model_type, "hy_v4_flash")) return @import("hy4_metal.zig").open(a, gpa, io, o, problem);
+     const dense = q27_eng.isSenseNova(o.model_type) or q27_eng.ownsQwen27(a, io, o.model_type, o.dir);
+diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
+index a29d8940..04ecfe03 100644
+--- a/zig/src/native/qwen4_metal.zig
++++ b/zig/src/native/qwen4_metal.zig
+@@ -54,6 +54,14 @@ const P = struct {
+     }
+ };
+ pub const Native = F.native_host.Host(P, Api, L);
++/// Flash Next's replay engine serves its one recorded geometry; another routed checkpoint takes this runtime-shaped path.
++pub fn ownsRouted(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
++    const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
++    defer a.free(path);
++    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 24)) catch return false;
++    defer a.free(text);
++    return F.native_admission.runtimeRouted(a, text);
++}
+ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Open, problem: *[]const u8) !?Api.Opened {
+     if (try o.slideRefusal(a, "Macs")) |why| {
+         problem.* = why;
+-- 
+2.43.0
+
