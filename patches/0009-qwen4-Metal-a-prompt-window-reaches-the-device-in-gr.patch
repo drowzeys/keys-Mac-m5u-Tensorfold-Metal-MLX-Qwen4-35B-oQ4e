@@ -1,0 +1,48 @@
+From ab09c05d7a30dd2f3a59024ca1fe2bd9c4f8b967 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:37:39 -0500
+Subject: [PATCH 9/9] qwen4 Metal: a prompt window reaches the device in
+ growing parts
+
+The window's command buffer is committed after layers 1, 2, 4, 8, 16 and 32, so the device starts on the first
+layers while the host encodes the rest. Cold prefill 2,817-2,820 to 2,890-2,903 tok/s at 16.8k prompt tokens and
+2,984-2,992 to 3,084-3,088 at 2.2k; tokens unchanged.
+---
+ zig/src/families/qwen4/gpu_ops.zig   | 4 ++++
+ zig/src/families/qwen4/metal_gpu.zig | 5 +++++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index 0d404c1c..d2bff57f 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -433,6 +433,10 @@ pub fn Ops(comptime G: type) type {
+                 } else try o.gpu.writeback(h, w.branch, w.injection, h);
+             }
+             try o.scratch.rewind(o.layer_mark);
++            // A prompt window reaches the device in a few growing parts, so it works while the host encodes the rest:
++            // after layers 1, 2, 4, 8, ... each part is at work before the next, twice as long, is encoded.
++            const done = o.boundary_layer + 1;
++            if (comptime @hasDecl(G, "flush")) if (o.gpu.prompt and h.rows >= 256 and o.trace == null and done & (done - 1) == 0) try o.gpu.flush();
+         }
+     };
+ }
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index c6e1a0dd..b42db3ee 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -152,6 +152,11 @@ pub fn Gpu(comptime M: type) type {
+         pub fn submit(g: *Self) !void {
+             try g.backend.commands.?.submit();
+         }
++        /// Hand the encoded part of a long forward to the device and keep encoding: the queue runs buffers in order.
++        pub fn flush(g: *Self) !void {
++            try g.backend.commands.?.submit();
++            try g.backend.commands.?.begin();
++        }
+         pub fn discard(g: *Self) void {
+             g.backend.commands.?.discard();
+         }
+-- 
+2.43.0
+

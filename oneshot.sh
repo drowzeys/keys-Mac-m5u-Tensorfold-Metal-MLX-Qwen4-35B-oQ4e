@@ -5,19 +5,20 @@
 #      oQ4e-mtp repo ships the tokenizer as Python code; the server reads a tokenizer.json) and make the serve folder
 #   3. install the prebuilt server binary from this repo's release (or --build to compile it)
 #   4. start the server with the checkpoint's MTP head as the draft source
-# Usage: ./oneshot.sh [--build] [--no-download] [--no-start] [--models DIR]
+# Usage: ./oneshot.sh [--build] [--no-download] [--no-start] [--loop] [--models DIR]
 #   --no-download  the checkpoints are already under MODELS; only the tokenizer files are fetched if missing
+#   --loop         also fetch the Looped-Qwen4 adapter (two 23 MB bundles) and start with it at depth 3
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO=drowzeys/keys-Mac-m5u-Tensorfold-Metal-MLX-Qwen4-35B-oQ4e
-TAG=v1.1
-BUNDLE=tf-qwen4-35b-oq4e-macos-arm64-v1.1.tar.gz
-BUNDLE_SHA256=03ad0b0f59f778acb0db5fdf690f9cc1b6b0e913a3b4c38f3c4ca581aaa4a3b3
-BUILD=0; START=1; DOWNLOAD=1; MODELS="${MODELS:-$HERE/models}"
+TAG=v1.2
+BUNDLE=tf-qwen4-35b-oq4e-macos-arm64-v1.2.tar.gz
+BUNDLE_SHA256=dead6765f88b847c0a36b4d08ba9ca253287c636f6874726b3e740f9e25b88d1
+BUILD=0; START=1; DOWNLOAD=1; LOOP=0; MODELS="${MODELS:-$HERE/models}"
 while [ $# -gt 0 ]; do case "$1" in
-  --build) BUILD=1 ;; --no-start) START=0 ;; --no-download) DOWNLOAD=0 ;;
+  --build) BUILD=1 ;; --no-start) START=0 ;; --no-download) DOWNLOAD=0 ;; --loop) LOOP=1 ;;
   --models) MODELS="$2"; shift ;;
-  *) sed -n 2,9p "$0"; exit 1 ;; esac; shift; done
+  *) sed -n 2,10p "$0"; exit 1 ;; esac; shift; done
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "this recipe is for macOS on Apple Silicon"; exit 1; }
 command -v hf > /dev/null || { echo "the Hugging Face CLI is needed: pip install -U huggingface_hub"; exit 1; }
 mkdir -p "$MODELS"
@@ -29,6 +30,12 @@ fi
 T="$MODELS/Qwen4-35B-A3B-6bit-tokenizer"
 if [ ! -f "$T/tokenizer.json" ] || [ ! -f "$T/tokenizer_config.json" ] || [ ! -f "$T/chat_template.jinja" ]; then
   hf download mlx-community/Qwen4-35B-A3B-6bit tokenizer.json tokenizer_config.json chat_template.jinja --local-dir "$T"
+fi
+if [ "$LOOP" = 1 ]; then
+  A="$MODELS/Looped-Qwen4-35B-A3B"
+  if [ ! -f "$A/mlx/default_t3/loop_adapter_mlx.safetensors" ] || [ ! -f "$A/mlx/default_t2/loop_adapter_mlx.safetensors" ]; then
+    hf download sliderforthewin/Looped-Qwen4-35B-A3B --include "mlx/default_t2/*" --include "mlx/default_t3/*" --local-dir "$A"
+  fi
 fi
 # the folder the server reads: the shards and configs, plus a standard tokenizer.json and the chat template
 S="$MODELS/serve"; mkdir -p "$S"
@@ -44,10 +51,12 @@ else
   echo "$BUNDLE_SHA256  $W/$BUNDLE" | shasum -a 256 -c -
   tar -xzf "$W/$BUNDLE" -C "$W"
   mkdir -p "$HERE/bin"
-  cp "$W"/tf-qwen4-35b-oq4e-macos-arm64-v1.1/bin/tensorfold-native "$HERE/bin/tensorfold-native.new"
+  cp "$W"/tf-qwen4-35b-oq4e-macos-arm64-v1.2/bin/tensorfold-native "$HERE/bin/tensorfold-native.new"
   mv -f "$HERE/bin/tensorfold-native.new" "$HERE/bin/tensorfold-native"
   rm -rf "$W"
 fi
 "$HERE/bin/tensorfold-native" --version
-[ "$START" = 1 ] && MODELS="$MODELS" "$HERE/scripts/serve.sh" start
+if [ "$START" = 1 ]; then
+  if [ "$LOOP" = 1 ]; then MODELS="$MODELS" "$HERE/scripts/serve.sh" start --loop; else MODELS="$MODELS" "$HERE/scripts/serve.sh" start; fi
+fi
 exit 0

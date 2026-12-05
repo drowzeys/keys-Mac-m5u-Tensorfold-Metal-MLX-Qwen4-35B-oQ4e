@@ -11,5 +11,14 @@ How the checkpoint's draft head is driven (what it is fed, how its drafts chain 
 history) was learned by reading oMLX (https://github.com/jundot/omlx, Apache-2.0, Copyright 2025 oMLX
 contributors). No oMLX code is included; the implementation here is written in Zig and Metal for TensorFold.
 
+The optional looped mode (patch 0010, --loop) implements the recurrent-depth bridges of Looped-Qwen4-35B-A3B by Jason
+Titus: the workspace entry, the cross-pass mixers and the pass order as written in loopedqwen-next
+(https://github.com/jasontitus/loopedqwen-next, MIT, Copyright (c) 2026 Jason Titus), files
+src/looped_qwen_next/mlx_sidecar.py, mlx_flash/looped_qwen38_flash.py and scripts/export_mlx_serve_loop.py, with
+docs/SUSHI_QWEN4_35B.md of loopedqwen (https://github.com/jasontitus/loopedqwen, MIT). No code of those repositories is
+included; the implementation here is written in Zig and Metal for TensorFold. The adapter weights
+(https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B, MIT) are downloaded by oneshot.sh --loop and are not
+distributed here.
+
 This repository is an independent recipe and is not affiliated with or endorsed by the TensorFold project,
-the Qwen team, mlx-community, the oMLX project, Apple or RadixArk. No model weights are distributed here.
+the Qwen team, mlx-community, the oMLX project, Apple, RadixArk or the authors of Looped-Qwen4. No model weights are distributed here.

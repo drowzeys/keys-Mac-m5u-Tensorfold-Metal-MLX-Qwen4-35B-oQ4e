@@ -1,0 +1,452 @@
+From a422ef8b0e925d6f10384eb54c3d58bcf5abb99e Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:11:27 -0500
+Subject: [PATCH 7/9] qwen4 Metal: a decode round projects same-input matrices
+ in one dispatch
+
+A decode row spent about a third of its GPU time on per-dispatch cost (1,200 extra empty dispatches add 3.2 ms to a
+9.1 ms row). The GDN and attention input packs, the shared expert's three projections and a hyper-connection
+boundary's mix-down with its block injection now take one dispatch each, and the boundary's two activations another.
+Every output keeps the single kernels' arithmetic, so tokens are unchanged.
+---
+ .../metal/core/affine_chunk_multi.metal       | 89 +++++++++++++++++++
+ .../metal/core/hc_activation_pair.metal       | 31 +++++++
+ zig/src/families/qwen4/gpu_ops.zig            | 57 +++++++++++-
+ zig/src/families/qwen4/metal_chunks.zig       | 83 +++++++++++++++++
+ zig/src/families/qwen4/metal_gpu.zig          | 44 +++++++++
+ 5 files changed, 302 insertions(+), 2 deletions(-)
+ create mode 100644 zig/kernels/metal/core/affine_chunk_multi.metal
+ create mode 100644 zig/kernels/metal/core/hc_activation_pair.metal
+
+diff --git a/zig/kernels/metal/core/affine_chunk_multi.metal b/zig/kernels/metal/core/affine_chunk_multi.metal
+new file mode 100644
+index 00000000..ee57e46f
+--- /dev/null
++++ b/zig/kernels/metal/core/affine_chunk_multi.metal
+@@ -0,0 +1,89 @@
++// Two to four stored MLX affine projections of one input in one dispatch: each output keeps the arithmetic of the
++// single-projection kernels in affine_chunk_rows.metal, so a fused dispatch writes the same bits.
++// The build puts the shared chunk header at the marker.
++#include <metal_stdlib>
++using namespace metal;
++// TF_AFFINE_CHUNKS_HEADER
++
++// `first[i]`: projection i's first group along x. Each projection writes out[row * out_stride + out_offset + col].
++struct TfAffineMulti {
++    int count, rows, x_stride, lanes;
++    int first[4];
++    TfAffineChunks m[4];
++};
++#define TF_MULTI_BUFFERS \
++    device const ushort* x [[buffer(0)]], device ushort* out [[buffer(1)]], constant TfAffineMulti& p [[buffer(2)]], \
++    device const uint* w0 [[buffer(3)]], device const uchar* s0 [[buffer(4)]], device const uchar* b0 [[buffer(5)]], \
++    device const uint* w1 [[buffer(6)]], device const uchar* s1 [[buffer(7)]], device const uchar* b1 [[buffer(8)]], \
++    device const uint* w2 [[buffer(9)]], device const uchar* s2 [[buffer(10)]], device const uchar* b2 [[buffer(11)]], \
++    device const uint* w3 [[buffer(12)]], device const uchar* s3 [[buffer(13)]], device const uchar* b3 [[buffer(14)]]
++#define TF_MULTI_PICK(gx) \
++    const int i = (p.count > 3 && (gx) >= p.first[3]) ? 3 : (p.count > 2 && (gx) >= p.first[2]) ? 2 : (p.count > 1 && (gx) >= p.first[1]) ? 1 : 0; \
++    const TfAffineChunks m = p.m[i]; \
++    device const uint* w = i == 0 ? w0 : i == 1 ? w1 : i == 2 ? w2 : w3; \
++    device const uchar* s = i == 0 ? s0 : i == 1 ? s1 : i == 2 ? s2 : s3; \
++    device const uchar* b = i == 0 ? b0 : i == 1 ? b1 : i == 2 ? b2 : b3; \
++    const ulong spot = ulong(uint(m.out_offset));
++
++// (sum of (n + 3) / 4, rows) groups of 128.
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void tf_affine_multi_rows(
++    TF_MULTI_BUFFERS, uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    TF_MULTI_PICK(int(group.x))
++    const int lane = lid & 31, col = (int(group.x) - p.first[i]) * 4 + int(lid >> 5), row = int(group.y);
++    if (col >= m.n || row >= p.rows) return;
++    device const ushort* xr = x + ulong(row) * p.x_stride;
++    float partial;
++    if (m.bits == 4) partial = ac_lane(xr, w, s, b, ulong(col), m.k, m.group_shift, m.scale_kind, lane, 4);
++    else if (m.bits == 8) partial = ac_lane(xr, w, s, b, ulong(col), m.k, m.group_shift, m.scale_kind, lane, 8);
++    else partial = ac_lane(xr, w, s, b, ulong(col), m.k, m.group_shift, m.scale_kind, lane, 6);
++    const float total = ac_reduce(partial);
++    if (lane == 0) out[ulong(row) * m.out_stride + spot + col] = ac_round(total);
++}
++
++// (sum of (n + 3) / 4, 1) groups of 128: a verify round's R rows from one walk of each stored row.
++#define TF_MULTI_ROUND(R, NAME) \
++[[max_total_threads_per_threadgroup(128)]] [[kernel]] void NAME( \
++    TF_MULTI_BUFFERS, uint lid [[thread_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) { \
++    TF_MULTI_PICK(int(group.x)) \
++    const int lane = lid & 31, col = (int(group.x) - p.first[i]) * 4 + int(lid >> 5); \
++    if (col >= m.n) return; \
++    float partial[R]; \
++    if (m.bits == 4) ac_lane_rows<R>(x, p.x_stride, w, s, b, ulong(col), m.k, m.group_shift, m.scale_kind, lane, 4, partial); \
++    else if (m.bits == 8) ac_lane_rows<R>(x, p.x_stride, w, s, b, ulong(col), m.k, m.group_shift, m.scale_kind, lane, 8, partial); \
++    else ac_lane_rows<R>(x, p.x_stride, w, s, b, ulong(col), m.k, m.group_shift, m.scale_kind, lane, 6, partial); \
++    for (int r = 0; r < R; r++) { \
++        const float total = ac_reduce(partial[r]); \
++        if (lane == 0) out[ulong(r) * m.out_stride + spot + col] = ac_round(total); \
++    } \
++}
++TF_MULTI_ROUND(2, tf_affine_multi_round2)
++TF_MULTI_ROUND(3, tf_affine_multi_round3)
++TF_MULTI_ROUND(4, tf_affine_multi_round4)
++#undef TF_MULTI_ROUND
++
++// (sum of n, rows) groups of p.lanes threads: wide inputs, one output a group, as tf_affine_chunk_wide.
++[[max_total_threads_per_threadgroup(1024)]] [[kernel]] void tf_affine_multi_wide(
++    TF_MULTI_BUFFERS, uint lid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint2 group [[threadgroup_position_in_grid]]) {
++    threadgroup float part[32];
++    TF_MULTI_PICK(int(group.x))
++    const int col = int(group.x) - p.first[i], row = int(group.y), chunks = m.k >> 4, words = m.bits >> 1;
++    device const uint* wr = w + ulong(col) * ulong(chunks * words);
++    device const ushort* xr = x + ulong(row) * p.x_stride;
++    const ulong meta = ulong(col) * ulong(m.k >> m.group_shift);
++    float partial = 0.0f;
++    for (int c = int(lid); c < chunks; c += p.lanes) {
++        float v[16];
++        const float sum = ac_inputs(xr + c * 16, v);
++        const ulong g = meta + ulong((c << 4) >> m.group_shift);
++        const float dot = m.bits == 4 ? ac_dot(wr + c * words, v, 4) : m.bits == 8 ? ac_dot(wr + c * words, v, 8) : ac_dot(wr + c * words, v, 6);
++        partial += ac_meta(s, g, m.scale_kind) * dot + ac_meta(b, g, m.scale_kind) * sum;
++    }
++    partial = ac_reduce(partial);
++    if ((lid & 31) == 0) part[sg] = partial;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (lid != 0) return;
++    float total = 0.0f;
++    for (int j = 0; j < p.lanes / 32; j++) total += part[j];
++    out[ulong(row) * m.out_stride + spot + col] = ac_round(total);
++}
+diff --git a/zig/kernels/metal/core/hc_activation_pair.metal b/zig/kernels/metal/core/hc_activation_pair.metal
+new file mode 100644
+index 00000000..49621b10
+--- /dev/null
++++ b/zig/kernels/metal/core/hc_activation_pair.metal
+@@ -0,0 +1,31 @@
++// A hyper-connection boundary's two activations in one dispatch: the low-rank rows and the raw block injection,
++// each through the shared tf_hc_activation, so both write what the single-activation kernel writes.
++#include <metal_stdlib>
++using namespace metal;
++#define TF_INLINE inline
++#define TF_DATA device
++#define TF_INDEX ulong
++#define TF_FROM_BITS as_type<float>
++#define TF_TO_BITS as_type<uint>
++#define TF_LDEXP ldexp
++#define TF_FMA fma
++#define TF_HALF(bits) float(as_type<half>(ushort(bits)))
++// TF_WEIGHT_ONLY_HEADER
++inline float tf_hc_sigmoid(float x){const float e=metal::precise::exp(-metal::abs(x));return (x<0?e:1.0f)/(1.0f+e);}
++inline float tf_hc_silu(float x){const float e=metal::precise::exp(-metal::abs(x));return (x<0?x*e:x)/(1.0f+e);}
++#define TF_HC_EXP metal::precise::exp
++#define TF_HC_SIGMOID tf_hc_sigmoid
++#define TF_HC_SILU tf_hc_silu
++// TF_HC_ACTIVATION_HEADER
++struct TfHcPair { int rows, low, raw, streams; };
++[[max_total_threads_per_threadgroup(256)]] [[kernel]] void qwen4_hc_activation_pair(
++    device const ushort* x [[buffer(0)]], device ushort* out [[buffer(1)]], device const ushort* xi [[buffer(2)]],
++    device ushort* outi [[buffer(3)]], constant TfHcPair& p [[buffer(4)]], uint group [[threadgroup_position_in_grid]],
++    uint lane [[thread_index_in_threadgroup]]) {
++    const ulong i = ulong(group) * 256 + lane, n = ulong(p.rows) * p.low, m = ulong(p.rows) * p.raw;
++    if (i < n) {
++        out[i] = tf_hc_activation(x[i], p.streams, 0);
++        return;
++    }
++    if (i - n < m) outi[i - n] = tf_hc_activation(xi[i - n], p.streams, 1);
++}
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index 5bb6db79..c3ed555d 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -30,6 +30,8 @@ pub fn Ops(comptime G: type) type {
+         boundary_layer: usize = 0,
+         /// A writeback waiting for the norm that next reads its streams: one kernel then does both.
+         pending: ?struct { h: Tensor, branch: Tensor, injection: Tensor } = null,
++        /// A boundary's raw injection rows, projected in the dispatch that projected its mix-down.
++        injected: ?struct { t: Tensor, down: Tensor, act: ?Tensor = null, layer: usize, b: graph.Boundary } = null,
+         /// The next boundary's normed rows, left by a layer's last writeback before its scratch is reused.
+         carried: ?Tensor = null,
+         carry: ?[2]Tensor = null,
+@@ -115,6 +117,20 @@ pub fn Ops(comptime G: type) type {
+         }
+         pub fn hcProject(o: *Self, layer: usize, b: graph.Boundary, p: graph.Projection, x: Tensor) !Tensor {
+             const h = o.hc(layer, b);
++            if (comptime @hasDecl(G, "projectMany")) {
++                if (p == .inject) if (o.injected) |ready| {
++                    if (ready.layer != layer or ready.b != b or ready.t.rows != x.rows) return error.Qwen4InjectionMissing;
++                    return ready.t;
++                };
++                // The mix-down and the block injection read the same normed rows: a decode round projects both at once.
++                if (p == .down and o.trace == null and o.injected == null) if (h.inject) |inject| if (x.kind == .bf16 and x.width == h.down.params.k and o.gpu.many(&.{ h.down, inject })) {
++                    const down = try o.take(x.rows, @intCast(h.down.params.n));
++                    const raw = try o.take(x.rows, @intCast(inject.params.n));
++                    try o.gpu.projectMany(&.{ h.down, inject }, x, &.{ .{ .t = down }, .{ .t = raw } });
++                    o.injected = .{ .t = raw, .down = down, .layer = layer, .b = b };
++                    return down;
++                };
++            }
+             const out = try o.project(switch (p) {
+                 .down => h.down,
+                 .up => h.up,
+@@ -132,6 +148,21 @@ pub fn Ops(comptime G: type) type {
+         }
+         fn activate(o: *Self, x: Tensor, streams: usize, injection: bool) !Tensor {
+             if (streams != o.model.c.streams) return error.Qwen4HcGeometry;
++            if (comptime @hasDecl(G, "hcActivationPair")) if (o.injected) |*ready| {
++                if (injection) {
++                    // The boundary's raw injection came with its mix-down; its activation may have come with the low rows'.
++                    const kept = ready.*;
++                    o.injected = null;
++                    if (x.offset != kept.t.offset) return error.Qwen4InjectionMissing;
++                    if (kept.act) |done| return done;
++                } else if (ready.act == null and x.offset == ready.down.offset) {
++                    const low = try o.take(x.rows, x.width);
++                    const act = try o.take(x.rows, ready.t.width);
++                    try o.gpu.hcActivationPair(x, low, ready.t, act, streams);
++                    ready.act = act;
++                    return low;
++                }
++            };
+             const out = try o.take(x.rows, x.width);
+             try o.gpu.hcActivation(x, out, streams, injection);
+             try o.note(o.trace_layer, o.trace_scope, if (injection) "injection" else "low", out);
+@@ -188,6 +219,16 @@ pub fn Ops(comptime G: type) type {
+             var width: usize = 0;
+             for (matrices) |m| width = try std.math.add(usize, width, @intCast(m.params.n));
+             const out = try o.take(x.rows, width);
++            if (comptime @hasDecl(G, "projectMany")) if (o.trace == null and x.kind == .bf16 and x.width == matrices[0].params.k and o.gpu.many(matrices)) {
++                var dests: [8]G.Dest = undefined;
++                var at: usize = 0;
++                for (matrices, 0..) |m, i| {
++                    dests[i] = .{ .t = out, .column = at };
++                    at += @intCast(m.params.n);
++                }
++                try o.gpu.projectMany(matrices, x, dests[0..matrices.len]);
++                return out;
++            };
+             const mark = o.scratch.used;
+             var col: usize = 0;
+             for (matrices) |m| {
+@@ -338,8 +379,20 @@ pub fn Ops(comptime G: type) type {
+             const c = o.model.c;
+             if (!@hasDecl(G, "routed")) return error.Qwen4RoutedLayer;
+             if (x.width != c.hidden or x.kind != .bf16) return error.Qwen4ProjectionShape;
+-            const shared_gate = try o.project(r.shared_gate, x);
+-            const shared = try o.project(r.shared.down, try o.swiglu(try o.project(r.shared.gate, x), try o.project(r.shared.up, x)));
++            var shared_gate: Tensor = undefined;
++            var shared: Tensor = undefined;
++            const fused = comptime @hasDecl(G, "projectMany");
++            if (fused and o.trace == null and o.gpu.many(&.{ r.shared_gate, r.shared.gate, r.shared.up })) {
++                // The shared expert's three projections of x in one dispatch.
++                shared_gate = try o.take(x.rows, @intCast(r.shared_gate.params.n));
++                const gate = try o.take(x.rows, @intCast(r.shared.gate.params.n));
++                const up = try o.take(x.rows, @intCast(r.shared.up.params.n));
++                try o.gpu.projectMany(&.{ r.shared_gate, r.shared.gate, r.shared.up }, x, &.{ .{ .t = shared_gate }, .{ .t = gate }, .{ .t = up } });
++                shared = try o.project(r.shared.down, try o.swiglu(gate, up));
++            } else {
++                shared_gate = try o.project(r.shared_gate, x);
++                shared = try o.project(r.shared.down, try o.swiglu(try o.project(r.shared.gate, x), try o.project(r.shared.up, x)));
++            }
+             const logits = try o.scratch.take(x.rows, c.experts, .f32);
+             const ids = try o.scratch.take(x.rows, c.topk, .f32);
+             const weights = try o.scratch.take(x.rows, c.topk, .f32);
+diff --git a/zig/src/families/qwen4/metal_chunks.zig b/zig/src/families/qwen4/metal_chunks.zig
+index 3600e412..cd94161e 100644
+--- a/zig/src/families/qwen4/metal_chunks.zig
++++ b/zig/src/families/qwen4/metal_chunks.zig
+@@ -51,6 +51,27 @@ pub fn bits(p: wo.Params) c_int {
+         else => 6,
+     };
+ }
++pub const many_kernels = [_][]const u8{ "tf_affine_multi_rows", "tf_affine_multi_round2", "tf_affine_multi_round3", "tf_affine_multi_round4", "tf_affine_multi_wide" };
++pub const max_many = 4;
++pub const ManyParams = extern struct { count: c_int, rows: c_int, x_stride: c_int, lanes: c_int, first: [max_many]c_int, m: [max_many]Params };
++/// The lanes a wide input's one-output groups take; null for the four-output groups of a narrower input.
++pub fn wideLanes(p: wo.Params) ?usize {
++    const width: usize = @intCast(p.k);
++    const lanes: usize = @min(1024, width / 16);
++    return if (width >= 8192 and lanes % 32 == 0) lanes else null;
++}
++/// True when one dispatch can take these projections of one input.
++pub fn together(ps: []const wo.Params) bool {
++    if (ps.len < 2 or ps.len > max_many) return false;
++    for (ps) |p| if (!serves(p) or p.k != ps[0].k or wideLanes(p) != wideLanes(ps[0])) return false;
++    return true;
++}
++pub fn manySource(a: std.mem.Allocator) ![]u8 {
++    const wrapper = @embedFile("../../../kernels/metal/core/affine_chunk_multi.metal");
++    if (std.mem.count(u8, wrapper, marker) != 1) return error.Qwen4ChunksSource;
++    const at = std.mem.indexOf(u8, wrapper, marker).?;
++    return std.mem.concat(a, u8, &.{ wrapper[0..at], header, wrapper[at + marker.len ..] });
++}
+ pub fn groupShift(p: wo.Params) c_int {
+     return @intCast(std.math.log2_int(u32, @intCast(p.group)));
+ }
+@@ -61,6 +82,10 @@ pub fn Kernels(comptime metal: type) type {
+         device: metal.Device,
+         pipes: [kernels.len * widths.len]metal.Pipeline = undefined,
+         count: usize = 0,
++        many: [many_kernels.len]metal.Pipeline = undefined,
++        many_count: usize = 0,
++        /// One stored projection of a fused dispatch; its outputs land at `out[row * out_stride + out_offset + col]`.
++        pub const Item = struct { stored: wo.Params, w: View, s: View, b: View, out_stride: usize, out_offset: usize };
+         pub fn load(a: std.mem.Allocator, device: metal.Device) !Self {
+             const text = try source(a);
+             defer a.free(text);
+@@ -75,16 +100,74 @@ pub fn Kernels(comptime metal: type) type {
+                 out.count += 1;
+                 if (pipe.maxThreads() < 128 or pipe.simdWidth() != 32) return error.Qwen4ChunksThreads;
+             };
++            const many_text = try manySource(a);
++            defer a.free(many_text);
++            const many_lib = try metal.Library.fromSource(device, many_text, metal.CompileOptions.mlx());
++            defer many_lib.deinit();
++            for (many_kernels) |kernel| {
++                const pipe = try metal.Pipeline.init(device, many_lib, kernel, false);
++                out.many[out.many_count] = pipe;
++                out.many_count += 1;
++                if (pipe.maxThreads() < 128 or pipe.simdWidth() != 32) return error.Qwen4ChunksThreads;
++            }
+             return out;
+         }
+         /// The owner drains its queue before releasing a pipeline referenced by earlier encoders.
+         pub fn deinit(k: *Self) void {
+             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
++            for (k.many[0..k.many_count]) |pipe| pipe.deinit();
+             k.* = undefined;
+         }
+         fn need(v: View, bytes: usize, alignment: usize) !void {
+             if (v.offset > v.buffer.length() or v.len > v.buffer.length() - v.offset or v.len < bytes or v.offset % alignment != 0) return error.Qwen4ChunksBuffer;
+         }
++        /// True when `encodeMany` takes these projections: the single kernels' own choice of grid for each of them.
++        pub fn takesMany(k: *const Self, ps: []const wo.Params) bool {
++            if (!together(ps)) return false;
++            if (wideLanes(ps[0])) |lanes| {
++                if (k.many[4].maxThreads() < lanes) return false;
++                for (ps) |p| if (k.pipes[widths.len + index(p)].maxThreads() < lanes) return false;
++            }
++            return true;
++        }
++        /// Two to four projections of the rows at `x` in one dispatch; each writes what `encode` would have.
++        pub fn encodeMany(k: *const Self, e: metal.ComputeEncoder, items: []const Item, rows: usize, x: View, x_stride: usize, out: View) !void {
++            if (e.deviceId() != k.device.id) return error.Qwen4ChunksContext;
++            if (items.len < 2 or items.len > max_many or rows == 0 or rows > 2048) return error.Qwen4ChunksShape;
++            const width: usize = @intCast(items[0].stored.k);
++            const lanes = wideLanes(items[0].stored);
++            var p: ManyParams = .{ .count = @intCast(items.len), .rows = @intCast(rows), .x_stride = @intCast(x_stride), .lanes = @intCast(lanes orelse 32), .first = @splat(0), .m = undefined };
++            try need(x, ((rows - 1) * x_stride + width) * 2, 2);
++            if (x_stride < width) return error.Qwen4ChunksShape;
++            var groups: usize = 0;
++            for (0..max_many) |i| {
++                const item = items[@min(i, items.len - 1)];
++                const stored = item.stored;
++                const n: usize = @intCast(stored.n);
++                if (i < items.len) {
++                    if (!serves(stored) or stored.k != items[0].stored.k or wideLanes(stored) != lanes or item.out_offset > std.math.maxInt(u32) or n > item.out_stride) return error.Qwen4ChunksShape;
++                    var one = stored;
++                    one.rows = 1;
++                    const sizes = try wo.validate(one);
++                    try need(item.w, sizes.weight, 4);
++                    try need(item.s, sizes.scales, if (stored.scale_kind == .f32) 4 else 2);
++                    try need(item.b, sizes.biases, if (stored.scale_kind == .f32) 4 else 2);
++                    try need(out, ((rows - 1) * item.out_stride + item.out_offset + n) * 2, 2);
++                    p.first[i] = @intCast(groups);
++                    groups += if (lanes != null) n else (n + 3) / 4;
++                }
++                p.m[i] = .{ .rows = @intCast(rows), .n = stored.n, .k = stored.k, .x_stride = @intCast(x_stride), .out_stride = @intCast(item.out_stride), .out_offset = @bitCast(@as(u32, @intCast(item.out_offset))), .scale_kind = @backingInt(stored.scale_kind), .group_shift = groupShift(stored), .bits = bits(stored), .lanes = @intCast(lanes orelse 32) };
++                // An unused slot repeats the last projection's buffers; no group reads them.
++                for ([_]View{ item.w, item.s, item.b }, 0..) |v, j| e.setBuffer(v.buffer, v.offset, 3 + i * 3 + j);
++            }
++            const round = lanes == null and rows >= 2 and rows <= round_rows;
++            e.setPipeline(k.many[if (lanes != null) 4 else if (round) rows - 1 else 0]);
++            e.setBuffer(x.buffer, x.offset, 0);
++            e.setBuffer(out.buffer, out.offset, 1);
++            e.setBytes(std.mem.asBytes(&p), 2);
++            if (lanes) |l| e.dispatchGroups(metal.Size.of(groups, rows, 1), metal.Size.of(l, 1, 1)) else e.dispatchGroups(metal.Size.of(groups, if (round) 1 else rows, 1), metal.Size.of(128, 1, 1));
++            e.barrier();
++        }
+         /// `stored`: one output row count and input width; x rows are `x_stride` apart, outputs land at
+         /// `out[row * out_stride + out_offset + col]`.
+         pub fn encode(k: *const Self, e: metal.ComputeEncoder, stored: wo.Params, rows: usize, x: View, x_stride: usize, w: View, s: View, b: View, out: View, out_stride: usize, out_offset: usize) !void {
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index d5426cb9..05fd431e 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -48,6 +48,7 @@ pub fn Gpu(comptime M: type) type {
+         /// so a resumed prompt reads the same arithmetic as a fresh one.
+         prompt: bool = false,
+         enter: ?M.Pipeline = null,
++        pair: ?M.Pipeline = null,
+         mean: ?M.Pipeline = null,
+         rms: ?M.Pipeline = null,
+         fused: ?M.Pipeline = null,
+@@ -66,6 +67,14 @@ pub fn Gpu(comptime M: type) type {
+             const activation_text = try Activation.source(a, body, hc_body, @embedFile("../../../kernels/metal/core/hc_activation.metal"), false);
+             defer a.free(activation_text);
+             out.activation = try Activation.Kernels.load(b.device, activation_text, false);
++            {
++                const text = try Activation.source(a, body, hc_body, @embedFile("../../../kernels/metal/core/hc_activation_pair.metal"), false);
++                defer a.free(text);
++                const lib = try M.Library.fromSource(b.device, text, M.CompileOptions.mlx());
++                defer lib.deinit();
++                out.pair = try M.Pipeline.init(b.device, lib, "qwen4_hc_activation_pair", false);
++                if (out.pair.?.maxThreads() < 256) return error.Qwen4HcThreads;
++            }
+             const pointwise_text = try Pointwise.source(a, body, hc_body, @embedFile("../../../kernels/metal/core/hc_pointwise.metal"), false);
+             defer a.free(pointwise_text);
+             out.pointwise = try Pointwise.Kernels.load(b.device, pointwise_text, false);
+@@ -124,6 +133,7 @@ pub fn Gpu(comptime M: type) type {
+             if (g.sums) |b| g.backend.release(b);
+             if (g.mean) |p| p.deinit();
+             if (g.enter) |p| p.deinit();
++            if (g.pair) |p| p.deinit();
+             if (g.lanes) |*l| l.deinit();
+             if (g.rms) |p| p.deinit();
+             if (g.fused) |p| p.deinit();
+@@ -245,6 +255,29 @@ pub fn Gpu(comptime M: type) type {
+             const at = w.offsets();
+             try g.chunked.?.encode(try g.encoder(), w.params, x.rows, try view(Chunks.View, x), x.width, from(Chunks.View, w.weight, at[0]), from(Chunks.View, w.scales, at[1]), from(Chunks.View, w.biases, at[2]), try view(Chunks.View, y), y.width, column);
+         }
++        /// A projection's destination: `t`'s rows from `column`.
++        pub const Dest = struct { t: Tensor, column: usize = 0 };
++        /// True in a decode round for projections of one input that one dispatch can take.
++        pub fn many(g: *const Self, ws: []const Model.Matrix) bool {
++            if (g.prompt or ws.len < 2 or ws.len > chunks.max_many) return false;
++            const k = &(g.chunked orelse return false);
++            var ps: [chunks.max_many]core.weight_only.Params = undefined;
++            for (ws, 0..) |w, i| ps[i] = w.params;
++            return k.takesMany(ps[0..ws.len]);
++        }
++        /// outs[i].t[row, column ..][0..n_i] = W_i x[row] for every projection, as `projectInto` writes each.
++        pub fn projectMany(g: *Self, ws: []const Model.Matrix, x: Tensor, outs: []const Dest) !void {
++            if (ws.len != outs.len or ws.len > chunks.max_many or x.kind != .bf16) return error.Qwen4ProjectionShape;
++            var items: [chunks.max_many]Chunks.Item = undefined;
++            for (ws, outs, 0..) |w, o, i| {
++                if (o.t.rows != x.rows or o.t.kind != .bf16 or o.t.buffer.id != outs[0].t.buffer.id or o.t.offset % 2 != 0) return error.Qwen4ProjectionShape;
++                if (o.column > o.t.width or @as(usize, @intCast(w.params.n)) > o.t.width - o.column) return error.Qwen4ProjectionShape;
++                const at = w.offsets();
++                items[i] = .{ .stored = w.params, .w = from(Chunks.View, w.weight, at[0]), .s = from(Chunks.View, w.scales, at[1]), .b = from(Chunks.View, w.biases, at[2]), .out_stride = o.t.width, .out_offset = o.t.offset / 2 + o.column };
++            }
++            const whole = outs[0].t.buffer;
++            try g.chunked.?.encodeMany(try g.encoder(), items[0..ws.len], x.rows, try view(Chunks.View, x), x.width, .{ .buffer = whole, .len = whole.length() });
++        }
+         /// A stored buffer from a row's byte offset to its end; the dummy of an unused table stays whole.
+         fn from(comptime V: type, b: M.Buffer, offset: usize) V {
+             const at = @min(offset, b.length());
+@@ -344,6 +377,17 @@ pub fn Gpu(comptime M: type) type {
+                 try g.activation.?.encode(try g.encoder(), .{ .rows = @intCast(xs.rows), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, xs), try view(Activation.View, try y.subRows(off, xs.rows)));
+             }
+         }
++        /// y = the low-rank activation of x and yi = the block injection of xi, as two hcActivation calls write them.
++        pub fn hcActivationPair(g: *Self, x: Tensor, y: Tensor, xi: Tensor, yi: Tensor, streams: usize) !void {
++            if (x.rows != y.rows or x.width != y.width or xi.rows != x.rows or yi.rows != x.rows or xi.width != yi.width or x.kind != .bf16 or y.kind != .bf16 or xi.kind != .bf16 or yi.kind != .bf16 or streams != g.c.streams) return error.Qwen4HcGeometry;
++            const p = extern struct { rows: c_int, low: c_int, raw: c_int, streams: c_int }{ .rows = @intCast(x.rows), .low = @intCast(x.width), .raw = @intCast(xi.width), .streams = @intCast(streams) };
++            const e = try g.encoder();
++            e.setPipeline(g.pair orelse return error.Qwen4HcGeometry);
++            for ([_]Tensor{ x, y, xi, yi }, 0..) |t, i| e.setBuffer(t.buffer, t.offset, i);
++            e.setBytes(std.mem.asBytes(&p), 4);
++            e.dispatchGroups(M.Size.of((x.rows * (x.width + xi.width) + 255) / 256, 1, 1), M.Size.of(256, 1, 1));
++            e.barrier();
++        }
+         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, _: Tensor) !void {
+             try g.hc.?.encode(try g.encoder(), .mix, .{ .rows = x.rows }, &.{ try view(Hc.View, up), try view(Hc.View, x), try view(Hc.View, y) });
+         }
+-- 
+2.43.0
+

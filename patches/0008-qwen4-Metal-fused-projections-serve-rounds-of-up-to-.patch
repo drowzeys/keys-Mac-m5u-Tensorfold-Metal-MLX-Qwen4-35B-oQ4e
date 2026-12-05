@@ -1,0 +1,66 @@
+From 35030e17e5b0dbbb9297829d32dc911b3fdcba73 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:37:39 -0500
+Subject: [PATCH 8/9] qwen4 Metal: fused projections serve rounds of up to four
+ rows only
+
+Shared rounds of five or more rows walk the weights once a row; there the fused kernel, which picks its code width
+at run time, measured slower than the single kernels (8 rows: 31.5 ms against 26.1 ms). Those rounds keep the
+single-projection dispatches.
+---
+ zig/src/families/qwen4/gpu_ops.zig   | 6 +++---
+ zig/src/families/qwen4/metal_gpu.zig | 7 ++++---
+ 2 files changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index c3ed555d..0d404c1c 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -123,7 +123,7 @@ pub fn Ops(comptime G: type) type {
+                     return ready.t;
+                 };
+                 // The mix-down and the block injection read the same normed rows: a decode round projects both at once.
+-                if (p == .down and o.trace == null and o.injected == null) if (h.inject) |inject| if (x.kind == .bf16 and x.width == h.down.params.k and o.gpu.many(&.{ h.down, inject })) {
++                if (p == .down and o.trace == null and o.injected == null) if (h.inject) |inject| if (x.kind == .bf16 and x.width == h.down.params.k and o.gpu.many(&.{ h.down, inject }, x.rows)) {
+                     const down = try o.take(x.rows, @intCast(h.down.params.n));
+                     const raw = try o.take(x.rows, @intCast(inject.params.n));
+                     try o.gpu.projectMany(&.{ h.down, inject }, x, &.{ .{ .t = down }, .{ .t = raw } });
+@@ -219,7 +219,7 @@ pub fn Ops(comptime G: type) type {
+             var width: usize = 0;
+             for (matrices) |m| width = try std.math.add(usize, width, @intCast(m.params.n));
+             const out = try o.take(x.rows, width);
+-            if (comptime @hasDecl(G, "projectMany")) if (o.trace == null and x.kind == .bf16 and x.width == matrices[0].params.k and o.gpu.many(matrices)) {
++            if (comptime @hasDecl(G, "projectMany")) if (o.trace == null and x.kind == .bf16 and x.width == matrices[0].params.k and o.gpu.many(matrices, x.rows)) {
+                 var dests: [8]G.Dest = undefined;
+                 var at: usize = 0;
+                 for (matrices, 0..) |m, i| {
+@@ -382,7 +382,7 @@ pub fn Ops(comptime G: type) type {
+             var shared_gate: Tensor = undefined;
+             var shared: Tensor = undefined;
+             const fused = comptime @hasDecl(G, "projectMany");
+-            if (fused and o.trace == null and o.gpu.many(&.{ r.shared_gate, r.shared.gate, r.shared.up })) {
++            if (fused and o.trace == null and o.gpu.many(&.{ r.shared_gate, r.shared.gate, r.shared.up }, x.rows)) {
+                 // The shared expert's three projections of x in one dispatch.
+                 shared_gate = try o.take(x.rows, @intCast(r.shared_gate.params.n));
+                 const gate = try o.take(x.rows, @intCast(r.shared.gate.params.n));
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index 05fd431e..c6e1a0dd 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -257,9 +257,10 @@ pub fn Gpu(comptime M: type) type {
+         }
+         /// A projection's destination: `t`'s rows from `column`.
+         pub const Dest = struct { t: Tensor, column: usize = 0 };
+-        /// True in a decode round for projections of one input that one dispatch can take.
+-        pub fn many(g: *const Self, ws: []const Model.Matrix) bool {
+-            if (g.prompt or ws.len < 2 or ws.len > chunks.max_many) return false;
++        /// True in a decode round of a few rows for projections of one input that one dispatch can take. Wider
++        /// rounds walk the weights once a row, where the single kernels compiled for one code width are faster.
++        pub fn many(g: *const Self, ws: []const Model.Matrix, rows: usize) bool {
++            if (g.prompt or rows > chunks.round_rows or ws.len < 2 or ws.len > chunks.max_many) return false;
+             const k = &(g.chunked orelse return false);
+             var ps: [chunks.max_many]core.weight_only.Params = undefined;
+             for (ws, 0..) |w, i| ps[i] = w.params;
+-- 
+2.43.0
+

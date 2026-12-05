@@ -1,0 +1,960 @@
+From 5854866e201272b813e5362b8ea96d9fcfff7187 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:21:22 -0500
+Subject: [PATCH] qwen4 Metal: --loop runs Qwen4-35B-A3B's core layers again,
+ with a looped-depth adapter's bridges
+
+--loop DIR loads a pre-folded adapter bundle (loop_adapter_mlx.json and .safetensors) and --loop-depth N sets the
+passes (default: the bundle's own). Layers before the core run once, the core N times on the same stored weights,
+the rest once. A stream's state is laid out with one layer for every layer evaluation, so each further pass has
+its own attention, indexer, recurrent and convolution caches, and rollback, kept prompt states and the draft head
+need no loop code. Between passes the adapter's bridges rewrite the four residual streams: an entry bridge from the
+core's entry state and the last pass's exit, and a mixer before each mixer layer, as three Metal kernels (grouped
+RMS norm, low-rank down product, gated update with per-stream RMS matching). A bridge is never preceded by a
+carried norm or a pending write of the streams.
+
+Refused: a bundle with LoRA tensors or any tensor the engine would not run, a non-zero LoopCD weight, layer-tap
+mixers, sushi_compat, a lexical layer inside the core, and --loop with --drafter. Depth 1 loads nothing of the
+adapter and is the stored model.
+---
+ zig/kernels/metal/core/loop_bridge.metal     | 111 +++++++
+ zig/src/core/engine_api.zig                  |   2 +
+ zig/src/families/flashnext/forward_graph.zig |   2 +
+ zig/src/families/qwen4/engine.zig            |  31 +-
+ zig/src/families/qwen4/gpu_ops.zig           |  64 +++-
+ zig/src/families/qwen4/loop.zig              | 292 +++++++++++++++++++
+ zig/src/families/qwen4/metal_gpu.zig         |  30 ++
+ zig/src/families/qwen4/metal_loop.zig        |  63 ++++
+ zig/src/families/qwen4/native_admission.zig  |   7 +-
+ zig/src/families/qwen4/native_host.zig       |   4 +
+ zig/src/native/metal.zig                     |   4 +
+ zig/src/server/cli.zig                       |   3 +
+ zig/src/server/cli_args.zig                  |   1 +
+ zig/src/server/cli_gpu_flags.zig             |   2 +-
+ 14 files changed, 599 insertions(+), 17 deletions(-)
+ create mode 100644 zig/kernels/metal/core/loop_bridge.metal
+ create mode 100644 zig/src/families/qwen4/loop.zig
+ create mode 100644 zig/src/families/qwen4/metal_loop.zig
+
+diff --git a/zig/kernels/metal/core/loop_bridge.metal b/zig/kernels/metal/core/loop_bridge.metal
+new file mode 100644
+index 00000000..71eb3c60
+--- /dev/null
++++ b/zig/kernels/metal/core/loop_bridge.metal
+@@ -0,0 +1,111 @@
++// Recurrent-depth bridges between passes of a looped core: grouped RMS norms, a low-rank product and the gated
++// update of the residual streams. Each stream's sums are FP32 by thread, then simdgroup, in one fixed order.
++#include <metal_stdlib>
++using namespace metal;
++// flags: 1 = entry (else mixer), 2 = s_hat scaled by the anchor's RMS (else matched to it), 4 = RMS-matched delta.
++struct TfLoop { uint rows, hidden, streams, rank, width, column, flags; float eps; };
++
++// (streams, rows) groups of 256: y[row, column + s hidden + d] = bf16(x rsqrt(mean(x^2) + eps) w), a stream at a time.
++[[max_total_threads_per_threadgroup(256)]] [[kernel]] void tf_loop_norm(
++    device const bfloat* x [[buffer(0)]], device const float* w [[buffer(1)]], device bfloat* y [[buffer(2)]],
++    constant TfLoop& p [[buffer(3)]], uint t [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    threadgroup float sums[8];
++    const uint s = group.x, r = group.y;
++    const ulong base = (ulong(r) * p.streams + s) * p.hidden;
++    float acc = 0.0f;
++    for (uint d = t; d < p.hidden; d += 256) {
++        const float v = float(x[base + d]);
++        acc = fma(v, v, acc);
++    }
++    acc = simd_sum(acc);
++    if (lane == 0) sums[sg] = acc;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float total = 0.0f;
++    for (uint k = 0; k < 8; k++) total += sums[k];
++    const float scale = 1.0f / sqrt(total / float(p.hidden) + p.eps);
++    const ulong out = ulong(r) * p.width + p.column + ulong(s) * p.hidden;
++    for (uint d = t; d < p.hidden; d += 256) y[out + d] = bfloat((float(x[base + d]) * scale) * w[ulong(s) * p.hidden + d]);
++}
++
++// (rank, rows) groups of one simdgroup: mid[row, r] = bf16(sum_k x[row, k] a[r, k]).
++[[max_total_threads_per_threadgroup(32)]] [[kernel]] void tf_loop_down(
++    device const bfloat* x [[buffer(0)]], device const bfloat* a [[buffer(1)]], device bfloat* mid [[buffer(2)]],
++    constant TfLoop& p [[buffer(3)]], uint lane [[thread_index_in_simdgroup]], uint2 group [[threadgroup_position_in_grid]]) {
++    const device bfloat* xr = x + ulong(group.y) * p.width;
++    const device bfloat* ar = a + ulong(group.x) * p.width;
++    float acc = 0.0f;
++    for (uint k = lane; k < p.width; k += 32) acc = fma(float(xr[k]), float(ar[k]), acc);
++    acc = simd_sum(acc);
++    if (lane == 0) mid[ulong(group.y) * p.rank + group.x] = bfloat(acc);
++}
++
++// (streams, rows) groups of 256, thread t holding dims t + 256 j of one stream: delta = bf16(mid b), then
++// entry: out = a + gs (s_hat - a) + gm delta', s_hat the normed last exit at the anchor's RMS;
++// mixer: out = k x + g delta'. delta' is delta at its stream's RMS under flag 4.
++[[max_total_threads_per_threadgroup(256)]] [[kernel]] void tf_loop_apply(
++    device const bfloat* base [[buffer(0)]], device const bfloat* prev [[buffer(1)]], device const bfloat* mid [[buffer(2)]],
++    device const bfloat* b [[buffer(3)]], device const float* norm [[buffer(4)]], device const float* gates [[buffer(5)]],
++    device bfloat* out [[buffer(6)]], constant TfLoop& p [[buffer(7)]], uint t [[thread_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint2 group [[threadgroup_position_in_grid]]) {
++    threadgroup float part[4][8];
++    const uint s = group.x, r = group.y, wide = p.hidden * p.streams, nt = p.hidden / 256;
++    const bool entry = (p.flags & 1u) != 0u;
++    const ulong row = ulong(r) * wide + ulong(s) * p.hidden;
++    const device bfloat* mr = mid + ulong(r) * p.rank;
++    float bv[16], sv[16], dv[16];
++    float sb = 0.0f, ss = 0.0f, sd = 0.0f;
++    for (uint j = 0; j < nt; j++) {
++        const uint d = j * 256 + t;
++        bv[j] = float(base[row + d]);
++        sb = fma(bv[j], bv[j], sb);
++        sv[j] = entry ? float(prev[row + d]) : 0.0f;
++        ss = fma(sv[j], sv[j], ss);
++        const device bfloat* br = b + (ulong(s) * p.hidden + d) * p.rank;
++        float4 acc = float4(0.0f);
++        for (uint k = 0; k < p.rank; k += 4)
++            acc = fma(float4(float(mr[k]), float(mr[k + 1]), float(mr[k + 2]), float(mr[k + 3])), float4(float(br[k]), float(br[k + 1]), float(br[k + 2]), float(br[k + 3])), acc);
++        dv[j] = float(bfloat((acc.x + acc.y) + (acc.z + acc.w)));
++        sd = fma(dv[j], dv[j], sd);
++    }
++    sb = simd_sum(sb);
++    ss = simd_sum(ss);
++    sd = simd_sum(sd);
++    if (lane == 0) {
++        part[0][sg] = sb;
++        part[1][sg] = ss;
++        part[2][sg] = sd;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float tb = 0.0f, ts = 0.0f, td = 0.0f;
++    for (uint k = 0; k < 8; k++) {
++        tb += part[0][k];
++        ts += part[1][k];
++        td += part[2][k];
++    }
++    const float h = float(p.hidden);
++    const float rms_b = sqrt(tb / h + p.eps);
++    const float dscale = (p.flags & 4u) != 0u ? rms_b / sqrt(td / h + p.eps) : 1.0f;
++    const float inv_s = 1.0f / sqrt(ts / h + p.eps);
++    float sn = 0.0f;
++    for (uint j = 0; j < nt; j++) {
++        const uint d = j * 256 + t;
++        sv[j] = (sv[j] * inv_s) * norm[ulong(s) * p.hidden + d];
++        sn = fma(sv[j], sv[j], sn);
++    }
++    sn = simd_sum(sn);
++    if (lane == 0) part[3][sg] = sn;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float tn = 0.0f;
++    for (uint k = 0; k < 8; k++) tn += part[3][k];
++    const float hat = (p.flags & 2u) != 0u ? rms_b : rms_b / sqrt(tn / h + p.eps);
++    for (uint j = 0; j < nt; j++) {
++        const uint d = j * 256 + t;
++        const ulong at = ulong(s) * p.hidden + d;
++        const float g0 = gates[at], g1 = gates[ulong(wide) + at];
++        const float delta = dv[j] * dscale;
++        const float v = entry ? (bv[j] + g0 * (sv[j] * hat - bv[j])) + g1 * delta : g0 * bv[j] + g1 * delta;
++        out[row + d] = bfloat(v);
++    }
++}
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 0ad799f7..04d85299 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -332,6 +332,8 @@ pub const Open = struct {
+     policy: []const u8 = "",
+     /// --vision: load the checkpoint's image tower (null: text only; an engine without one refuses).
+     vision: ?VisionOpen = null,
++    /// --loop: a looped-depth adapter's folder (Qwen4-35B-A3B); null: none. --loop-depth sets `loops`.
++    loop: ?[]const u8 = null,
+     /// --loops: passes over a looped model's recurrent block (Dory's; null: the checkpoint's own count).
+     loops: ?u32 = null,
+ };
+diff --git a/zig/src/families/flashnext/forward_graph.zig b/zig/src/families/flashnext/forward_graph.zig
+index 39f7463c..fc6b3db9 100644
+--- a/zig/src/families/flashnext/forward_graph.zig
++++ b/zig/src/families/flashnext/forward_graph.zig
+@@ -24,6 +24,8 @@ pub fn forward(o: anytype, g: Geometry, state: anytype, tokens: []const u32) !@T
+     errdefer state.poison();
+     var h = try o.embed(tokens, g.hidden, g.streams);
+     for (g.layers, 0..) |layer, i| {
++        // A looped model's bridges rewrite the streams in place before a layer reads them.
++        if (@hasDecl(@TypeOf(o.*), "beforeLayer")) try o.beforeLayer(i, h);
+         if (layer.ple) h = try o.ple(i, state, tokens, h);
+         const attention = try hyper(o, g, i, .attention, h, true);
+         const branch = switch (layer.kind) {
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index cf5f8e2a..bad6621d 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -10,6 +10,8 @@ pub fn Engine(comptime G: type) type {
+     const Scratch = @import("arena.zig").Arena(B);
+     const State = @import("state.zig").State(B);
+     const Batch = @import("batch_state.zig").Batch(State);
++    const loop_ = @import("loop.zig");
++    const Loop = loop_.Loaded(B);
+     return struct {
+         const Self = @This();
+         pub const Storage = B;
+@@ -27,6 +29,10 @@ pub fn Engine(comptime G: type) type {
+         every_head: bool = false,
+         config_text: []u8 = undefined,
+         c: cfg.Config = undefined,
++        /// The config stream state is laid out by: `c`, or under --loop one layer for every layer evaluation, so each
++        /// pass keeps caches of its own. It borrows `c`'s parsed document and is never closed.
++        sc: cfg.Config = undefined,
++        loop: ?Loop = null,
+         reader: @import("reader.zig").Reader = undefined,
+         weights: Placed = undefined,
+         model: Model = undefined,
+@@ -60,12 +66,24 @@ pub fn Engine(comptime G: type) type {
+             }
+             e.c = try cfg.parse(a, e.config_text, p);
+             e.stage = .config;
++            e.sc = e.c;
++            var meta: ?loop_.Meta = null;
++            if (o.loop_dir) |folder| {
++                if (!@hasDecl(G, "loadLoop")) return p.reject("--loop");
++                const m = try loop_.Meta.read(a, io, folder, &e.c, o.loop_depth, p);
++                // One pass is the stored model: nothing of the adapter is loaded.
++                if (m.shape.depth > 1) {
++                    meta = m;
++                    e.sc = try m.shape.unroll(&e.c);
++                    e.o.looped = true;
++                }
++            }
+             _ = try admission.check(&e.c, G.kind, p);
+             e.reader = try @import("reader.zig").Reader.open(a, io, dir, &e.c, p);
+             e.stage = .reader;
+             @import("reader.zig").settle(e.reader.namespace, &e.c);
+             const bytes = try Placed.measure(a, &e.reader, &e.c, p);
+-            e.plan = try admission.Plan.make(&e.c, G.kind, bytes, o, p);
++            e.plan = try admission.Plan.make(&e.sc, G.kind, bytes, e.o, p);
+             e.weights = try Placed.open(a, b, &e.reader, &e.c, e.plan.weights, p);
+             e.stage = .weights;
+             // A backend may keep its own layout of the placed matrices before the model borrows them.
+@@ -75,12 +93,16 @@ pub fn Engine(comptime G: type) type {
+             if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+             e.gpu = try loader.load(a, b, &e.c, p);
+             e.stage = .gpu;
++            if (meta) |m| {
++                e.loop = try Loop.open(a, io, b, o.loop_dir.?, &e.c, m, p);
++                try e.gpu.loadLoop();
++            }
+             e.scratch = try Scratch.open(b, e.plan.scratch, e.plan.scratch);
+             e.stage = .scratch;
+             e.slots = try a.alloc(Slot, o.streams);
+             e.stage = .slots;
+             for (e.slots) |*slot| {
+-                var state = try State.open(a, b, &e.c, o.capacity, o.window, e.plan.state);
++                var state = try State.open(a, b, &e.sc, o.capacity, o.window, e.plan.state);
+                 const last = b.allocate(e.plan.last_logits) catch |err| {
+                     state.deinitDrained();
+                     return err;
+@@ -103,6 +125,7 @@ pub fn Engine(comptime G: type) type {
+                 }
+                 e.a.free(e.slots);
+             }
++            if (e.loop) |*l| l.deinitDrained();
+             if (e.atLeast(.scratch)) e.backend.release(e.scratch.buffer);
+             if (e.atLeast(.gpu)) e.gpu.deinitDrained();
+             if (e.atLeast(.model)) e.model.deinit();
+@@ -180,7 +203,7 @@ pub fn Engine(comptime G: type) type {
+                 off += item.tokens.len;
+             }
+             var ls: [cfg.max_layers]graph.Layer = undefined;
+-            const geometry = try graph.geometry(&e.c, try graph.layers(&e.c, &ls));
++            const geometry = try graph.geometry(&e.sc, try graph.layers(&e.sc, &ls));
+             e.gpu.begin() catch |err| {
+                 e.fail();
+                 return err;
+@@ -195,7 +218,7 @@ pub fn Engine(comptime G: type) type {
+             try batch.begin();
+             // A lone prompt window heads its last row alone: the next window or the first draw reads no other.
+             const lone = items.len == 1 and items[0].ends and !e.every_head;
+-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .taps = if (e.tap_residual) &.{} else e.taps, .heads = if (lone) .last else .all };
++            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .taps = if (e.tap_residual) &.{} else e.taps, .heads = if (lone) .last else .all, .loop = if (e.loop) |*l| l else null };
+             const logits = try graph.forward(&ops, geometry, &batch, tokens);
+             off = 0;
+             for (items) |item| {
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index d2bff57f..531861c5 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -7,6 +7,7 @@ pub fn Ops(comptime G: type) type {
+     const B = G.Storage;
+     const Model = @import("model.zig").Model(B);
+     const Scratch = arena_.Arena(B);
++    const Loop = @import("loop.zig").Loaded(B);
+     return struct {
+         const Self = @This();
+         pub const Tensor = Scratch.Tensor;
+@@ -35,6 +36,41 @@ pub fn Ops(comptime G: type) type {
+         /// The next boundary's normed rows, left by a layer's last writeback before its scratch is reused.
+         carried: ?Tensor = null,
+         carry: ?[2]Tensor = null,
++        /// A looped model: its bridges, and the copies of the residual they read (the core's entry and last exit).
++        loop: ?*const Loop = null,
++        anchor: ?Tensor = null,
++        exit: ?Tensor = null,
++        /// The stored layer evaluation `layer` runs: the same one unless the model loops.
++        fn layerOf(o: *const Self, layer: usize) usize {
++            return if (o.loop) |l| l.meta.shape.physical(layer) else layer;
++        }
++        /// Evaluations in one forward.
++        fn count(o: *const Self) usize {
++            return if (o.loop) |l| l.meta.shape.total(o.model.layers.len) else o.model.layers.len;
++        }
++        /// Before evaluation `layer` of a looped model: keep the core's entry, or enter a further pass, or mix.
++        pub fn beforeLayer(o: *Self, layer: usize, h: Tensor) !void {
++            const l = o.loop orelse return;
++            const m = &l.meta;
++            const pass = m.shape.pass(layer) orelse return;
++            if (!@hasDecl(G, "loopBridge")) return error.Qwen4LoopMissing;
++            const anchor = o.anchor orelse return error.Qwen4ResidualMissing;
++            const exit = o.exit orelse return error.Qwen4ResidualMissing;
++            const first = (layer - m.shape.core_start) % m.shape.span() == 0;
++            const bytes = try h.bytes();
++            if (first and pass == 0) return o.scratch.backend.copy(anchor.buffer, anchor.offset, h.buffer, h.offset, bytes);
++            if (pass == 0) return;
++            const mixer = m.mixerOf(m.shape.physical(layer));
++            if (!first and mixer == null) return;
++            // No norm of the streams may be carried across a bridge, and no write to them may be pending.
++            if (o.pending != null or o.carried != null) return error.Qwen4ResidualMoved;
++            const flags: u32 = (if (m.rms_match) @as(u32, 0) else G.loop_scaled) | (if (m.delta_rms_match) G.loop_matched else 0);
++            if (first) {
++                try o.scratch.backend.copy(exit.buffer, exit.offset, h.buffer, h.offset, bytes);
++                try o.gpu.loopBridge(o.scratch, l.entry, pass, true, flags, anchor, exit, h);
++            }
++            if (mixer) |i| try o.gpu.loopBridge(o.scratch, l.mixers[i], pass, false, flags, h, exit, h);
++        }
+         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
+             const sink = o.trace orelse return;
+             var buffer: [192]u8 = undefined;
+@@ -78,6 +114,10 @@ pub fn Ops(comptime G: type) type {
+             o.hidden = h;
+             if (o.taps.len > 0) o.tapped = try o.take(tokens.len, o.taps.len * hidden);
+             try o.reserve(tokens.len);
++            if (o.loop != null) {
++                o.anchor = try o.take(tokens.len, hidden * streams);
++                o.exit = try o.take(tokens.len, hidden * streams);
++            }
+             o.layer_mark = o.scratch.used;
+             return h;
+         }
+@@ -90,8 +130,8 @@ pub fn Ops(comptime G: type) type {
+         fn hc(o: *Self, layer: usize, b: graph.Boundary) Model.Hc {
+             return switch (b) {
+                 .readout => o.model.readout,
+-                .attention => o.model.layers[layer].attention,
+-                .mlp => o.model.layers[layer].mlp,
++                .attention => o.model.layers[o.layerOf(layer)].attention,
++                .mlp => o.model.layers[o.layerOf(layer)].mlp,
+             };
+         }
+         pub fn hcNorm(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, hidden: usize, eps: f32) !Tensor {
+@@ -194,7 +234,7 @@ pub fn Ops(comptime G: type) type {
+             return h;
+         }
+         pub fn denseProject(o: *Self, layer: usize, p: graph.Projection, x: Tensor) !Tensor {
+-            const d = switch (o.model.layers[layer].feed) {
++            const d = switch (o.model.layers[o.layerOf(layer)].feed) {
+                 .dense => |d| d,
+                 .routed => return error.Qwen4RoutedLayer,
+             };
+@@ -246,7 +286,7 @@ pub fn Ops(comptime G: type) type {
+             return out;
+         }
+         pub fn delta(o: *Self, layer: usize, state: anytype, x: Tensor) !Tensor {
+-            const w = switch (o.model.layers[layer].mixer) {
++            const w = switch (o.model.layers[o.layerOf(layer)].mixer) {
+                 .linear => |w| w,
+                 else => return error.Qwen4LayerKind,
+             };
+@@ -269,7 +309,7 @@ pub fn Ops(comptime G: type) type {
+             return y;
+         }
+         pub fn indexed(o: *Self, layer: usize, state: anytype, x: Tensor) !Tensor {
+-            const w = switch (o.model.layers[layer].mixer) {
++            const w = switch (o.model.layers[o.layerOf(layer)].mixer) {
+                 .indexed => |w| w,
+                 else => return error.Qwen4LayerKind,
+             };
+@@ -292,7 +332,7 @@ pub fn Ops(comptime G: type) type {
+         }
+         /// A one-layer head's history rows: their keys, values and index rows alone enter the stream's cache.
+         pub fn indexedKeys(o: *Self, layer: usize, state: anytype, x: Tensor) !void {
+-            const w = switch (o.model.layers[layer].mixer) {
++            const w = switch (o.model.layers[o.layerOf(layer)].mixer) {
+                 .indexed => |w| w,
+                 else => return error.Qwen4LayerKind,
+             };
+@@ -302,7 +342,7 @@ pub fn Ops(comptime G: type) type {
+             try o.gpu.indexedKeys(o.scratch, w, state, layer, input, out);
+         }
+         pub fn ple(o: *Self, layer: usize, state: anytype, tokens: []const u32, h: Tensor) !Tensor {
+-            const w = o.model.layers[layer].ple orelse return error.Qwen4PleMissing;
++            const w = o.model.layers[o.layerOf(layer)].ple orelse return error.Qwen4PleMissing;
+             const c = o.model.c;
+             const embedding = try o.take(tokens.len, c.ple_dim);
+             if (@hasDecl(@TypeOf(state.*), "segments")) {
+@@ -372,7 +412,7 @@ pub fn Ops(comptime G: type) type {
+         }
+         /// The shared expert runs as a dense feed-forward; the routed kernel adds it under its sigmoid gate.
+         pub fn routed(o: *Self, layer: usize, x: Tensor) !Tensor {
+-            const r = switch (o.model.layers[layer].feed) {
++            const r = switch (o.model.layers[o.layerOf(layer)].feed) {
+                 .routed => |r| r,
+                 .dense => return error.Qwen4LayerKind,
+             };
+@@ -424,9 +464,11 @@ pub fn Ops(comptime G: type) type {
+                 // The layer's last writeback: its branch leaves scratch here, so the next boundary's norm runs now,
+                 // unless a lexical layer writes the streams first.
+                 const next = o.boundary_layer + 1;
+-                const lexical = next < o.model.layers.len and o.model.layers[next].ple != null;
+-                if (@hasDecl(G, "hcEnter") and !lexical) {
+-                    const norm = if (next < o.model.layers.len) o.model.layers[next].attention.norm else o.model.readout.norm;
++                const lexical = next < o.count() and o.model.layers[o.layerOf(next)].ple != null;
++                // A bridge rewrites the streams before the next evaluation: its norm cannot be taken here.
++                const bridged = if (o.loop) |l| l.meta.bridged(next) else false;
++                if (@hasDecl(G, "hcEnter") and !lexical and !bridged) {
++                    const norm = if (next < o.count()) o.model.layers[o.layerOf(next)].attention.norm else o.model.readout.norm;
+                     const kept = o.carry.?;
+                     try o.gpu.hcEnter(norm, h, w.branch, w.injection, kept[0], kept[1], o.model.c.eps);
+                     o.carried = kept[1];
+diff --git a/zig/src/families/qwen4/loop.zig b/zig/src/families/qwen4/loop.zig
+new file mode 100644
+index 00000000..33f075e7
+--- /dev/null
++++ b/zig/src/families/qwen4/loop.zig
+@@ -0,0 +1,292 @@
++//! Recurrent depth: a core span of layers run again with the same weights, joined by a bundle's trained bridges.
++//! A looped stream keeps one state layer for every layer evaluation, so the unrolled layout owns every pass's cache.
++const std = @import("std");
++const cfg = @import("config.zig");
++const st = @import("core").safetensors;
++pub const max_mixers = 16;
++pub const format = "mlx_serve_looped_qwen4_exp_v1";
++/// Layer evaluations in order: the prelude once, the core `depth` times, the coda once.
++pub const Shape = struct {
++    depth: u32,
++    core_start: usize,
++    core_end: usize,
++    pub fn span(s: Shape) usize {
++        return s.core_end - s.core_start;
++    }
++    pub fn total(s: Shape, layers: usize) usize {
++        return layers + (s.depth - 1) * s.span();
++    }
++    /// The stored layer an evaluation runs.
++    pub fn physical(s: Shape, v: usize) usize {
++        if (v < s.core_start) return v;
++        const rel = v - s.core_start;
++        if (rel < s.depth * s.span()) return s.core_start + rel % s.span();
++        return v - (s.depth - 1) * s.span();
++    }
++    /// The pass of a core evaluation; null outside the core.
++    pub fn pass(s: Shape, v: usize) ?usize {
++        if (v < s.core_start or v - s.core_start >= s.depth * s.span()) return null;
++        return (v - s.core_start) / s.span();
++    }
++    /// The state config: every evaluation is a layer of its own kind, so each pass has its own caches.
++    pub fn unroll(s: Shape, c: *const cfg.Config) !cfg.Config {
++        const n = s.total(c.layers);
++        if (n > cfg.max_layers) return error.Qwen4LoopDepth;
++        var out = c.*;
++        out.layers = n;
++        for (0..n) |v| {
++            out.kinds[v] = c.kinds[s.physical(v)];
++            out.ple[v] = c.ple[s.physical(v)];
++        }
++        return out;
++    }
++};
++pub const Meta = struct {
++    shape: Shape,
++    passes: u32,
++    mixers: [max_mixers]usize = undefined,
++    mixer_count: usize = 0,
++    /// s_hat keeps the normed state at the anchor's RMS (false: scaled by it, the older rule).
++    rms_match: bool,
++    /// The low-rank deltas are RMS-matched to their stream and the gates pass through tanh.
++    delta_rms_match: bool,
++    fn text(o: std.json.ObjectMap, name: []const u8) ?[]const u8 {
++        const v = o.get(name) orelse return null;
++        return if (v == .string) v.string else null;
++    }
++    fn int(o: std.json.ObjectMap, name: []const u8) ?usize {
++        const v = o.get(name) orelse return null;
++        return if (v == .integer) std.math.cast(usize, v.integer) else null;
++    }
++    fn flag(o: std.json.ObjectMap, name: []const u8) bool {
++        const v = o.get(name) orelse return false;
++        return v == .bool and v.bool;
++    }
++    /// `depth`: the passes to run (null: the bundle's own). The bundle is refused unless this engine runs all it asks.
++    pub fn parse(a: std.mem.Allocator, bytes: []const u8, c: *const cfg.Config, depth: ?u32, p: *cfg.Problem) !Meta {
++        var doc = std.json.parseFromSlice(std.json.Value, a, bytes, .{}) catch return p.reject("--loop: loop_adapter_mlx.json");
++        defer doc.deinit();
++        if (doc.value != .object) return p.reject("--loop: loop_adapter_mlx.json");
++        const o = doc.value.object;
++        if (!std.mem.eql(u8, text(o, "format") orelse "", format)) return p.reject("--loop: format");
++        const passes = int(o, "num_passes") orelse return p.reject("--loop: num_passes");
++        const start = int(o, "core_start") orelse return p.reject("--loop: core_start");
++        const end = int(o, "core_end") orelse return p.reject("--loop: core_end");
++        if (passes < 2 or passes > 8) return p.reject("--loop: num_passes");
++        if ((int(o, "hc_count") orelse 0) != c.streams) return p.reject("--loop: hc_count");
++        if ((int(o, "hidden_size") orelse 0) != c.hidden) return p.reject("--loop: hidden_size");
++        if (start == 0 or start >= end or end >= c.layers) return p.reject("--loop: core_start");
++        // A lexical layer reads the token history once: it may not sit in or after the looped span.
++        for (start..c.layers) |i| if (c.ple[i]) return p.reject("--loop: core_start");
++        if ((int(o, "coda_lora_layers") orelse 0) != 0) return p.reject("--loop: a bundle with LoRA layers");
++        if (flag(o, "has_dflash_bridges")) return p.reject("--loop: has_dflash_bridges");
++        if (flag(o, "sushi_compat")) return p.reject("--loop: sushi_compat");
++        if (!std.mem.eql(u8, text(o, "mixer_source") orelse "core_exit", "core_exit")) return p.reject("--loop: mixer_source");
++        if (o.get("loop_cd_omega")) |v| {
++            const omega: f64 = switch (v) {
++                .float => |x| x,
++                .integer => |x| @floatFromInt(x),
++                else => return p.reject("--loop: loop_cd_omega"),
++            };
++            if (omega != 0) return p.reject("--loop: loop_cd_omega");
++        }
++        const mode = text(o, "s_hat_mode") orelse "mul_ref_rms";
++        const matched = std.mem.eql(u8, mode, "rms_match");
++        if (!matched and !std.mem.eql(u8, mode, "mul_ref_rms")) return p.reject("--loop: s_hat_mode");
++        const run = depth orelse @as(u32, @intCast(passes));
++        if (run == 0 or run > passes) return p.reject("--loop-depth");
++        var out: Meta = .{ .shape = .{ .depth = run, .core_start = start, .core_end = end }, .passes = @intCast(passes), .rms_match = matched, .delta_rms_match = flag(o, "delta_rms_match") };
++        const list = o.get("mixer_layers") orelse return p.reject("--loop: mixer_layers");
++        if (list != .array or list.array.items.len > max_mixers) return p.reject("--loop: mixer_layers");
++        for (list.array.items) |v| {
++            const lid = if (v == .integer) std.math.cast(usize, v.integer) orelse return p.reject("--loop: mixer_layers") else return p.reject("--loop: mixer_layers");
++            if (lid < start or lid >= end) return p.reject("--loop: mixer_layers");
++            for (out.mixers[0..out.mixer_count]) |seen| if (seen >= lid) return p.reject("--loop: mixer_layers");
++            out.mixers[out.mixer_count] = lid;
++            out.mixer_count += 1;
++        }
++        if (out.shape.total(c.layers) > cfg.max_layers) return p.reject("--loop-depth");
++        return out;
++    }
++    pub fn read(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, depth: ?u32, p: *cfg.Problem) !Meta {
++        const path = try std.fs.path.join(a, &.{ dir, "loop_adapter_mlx.json" });
++        defer a.free(path);
++        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return p.reject("--loop: loop_adapter_mlx.json");
++        defer a.free(bytes);
++        return parse(a, bytes, c, depth, p);
++    }
++    pub fn mixerOf(m: *const Meta, layer: usize) ?usize {
++        for (m.mixers[0..m.mixer_count], 0..) |lid, i| if (lid == layer) return i;
++        return null;
++    }
++    /// True when evaluation `v` begins with a bridge that rewrites the streams.
++    pub fn bridged(m: *const Meta, v: usize) bool {
++        const pass = m.shape.pass(v) orelse return false;
++        if (pass == 0) return false;
++        return (v - m.shape.core_start) % m.shape.span() == 0 or m.mixerOf(m.shape.physical(v)) != null;
++    }
++};
++fn bf16(bits: u16) f32 {
++    return @bitCast(@as(u32, bits) << 16);
++}
++/// The bundle on the device: transposed low-rank factors as stored BF16, norm scales and gates as FP32.
++pub fn Loaded(comptime B: type) type {
++    return struct {
++        const Self = @This();
++        /// `a`: [rank][inputs] BF16. `b`: [wide][rank] BF16. `norm`: FP32 scales, one [wide] row an input.
++        /// `gates`: for each extra pass two FP32 [wide] rows (entry: state, mix; mixer: carry, mix).
++        pub const Bridge = struct { a: B.Buffer, b: B.Buffer, norm: B.Buffer, gates: B.Buffer, rank: usize, inputs: usize };
++        meta: Meta,
++        backend: *B,
++        entry: Bridge = undefined,
++        mixers: [max_mixers]Bridge = undefined,
++        made: usize = 0,
++        has_entry: bool = false,
++        const Host = struct {
++            a: std.mem.Allocator,
++            file: *const st.File,
++            p: *cfg.Problem,
++            wide: usize,
++            seen: usize = 0,
++            fn get(h: *Host, comptime fmt: []const u8, args: anytype, dtype: st.DType, shape: []const usize) !st.Tensor {
++                var name: [160]u8 = undefined;
++                const key = try std.fmt.bufPrint(&name, fmt, args);
++                const t = h.file.get(key) orelse return h.p.reject("--loop: a bridge tensor is missing");
++                if (!t.is(dtype, shape)) return h.p.reject("--loop: a bridge tensor's shape");
++                h.seen += 1;
++                return t;
++            }
++            /// A stored [rows, cols] BF16 matrix as [cols][rows].
++            fn turned(h: *Host, t: st.Tensor) ![]u16 {
++                const rows = t.shape[0];
++                const cols = t.shape[1];
++                const out = try h.a.alloc(u16, rows * cols);
++                for (0..rows) |r| for (0..cols) |col| {
++                    out[col * rows + r] = std.mem.readInt(u16, t.bytes[(r * cols + col) * 2 ..][0..2], .little);
++                };
++                return out;
++            }
++            fn floats(h: *Host, t: st.Tensor, out: []f32) void {
++                _ = h;
++                for (out, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, t.bytes[i * 4 ..][0..4], .little));
++            }
++        };
++        pub fn open(a: std.mem.Allocator, io: std.Io, b: *B, dir: []const u8, c: *const cfg.Config, meta: Meta, p: *cfg.Problem) !Self {
++            const path = try std.fs.path.join(a, &.{ dir, "loop_adapter_mlx.safetensors" });
++            defer a.free(path);
++            var file = st.File.open(a, io, path) catch return p.reject("--loop: loop_adapter_mlx.safetensors");
++            defer file.close(io);
++            // Per-layer low-rank pairs are LoRA: this engine runs the stored weights alone on every pass.
++            for (file.names.keys()) |name| if (std.mem.endsWith(u8, name, ".a_t") or std.mem.endsWith(u8, name, ".b_eff_t")) return p.reject("--loop: the bundle carries LoRA weights");
++            var arena: std.heap.ArenaAllocator = .init(a);
++            defer arena.deinit();
++            var h: Host = .{ .a = arena.allocator(), .file = &file, .p = p, .wide = c.wide() };
++            var out: Self = .{ .meta = meta, .backend = b };
++            errdefer out.deinitDrained();
++            const grid = [_]usize{ c.streams, c.hidden };
++            const wide = c.wide();
++            const extra = meta.passes - 1;
++            const scale = struct {
++                /// Stored zero-centred: the kernels multiply by (1 + w).
++                fn fill(host: *Host, t: st.Tensor, row: []f32) void {
++                    host.floats(t, row);
++                    for (row) |*v| v.* += 1.0;
++                }
++            };
++            {
++                const at = file.get("workspace_entry.entry_a_t") orelse return p.reject("--loop: a bridge tensor is missing");
++                if (at.dtype != .bf16 or at.rank != 2 or at.shape[0] != 2 * wide or at.shape[1] == 0 or at.shape[1] % 4 != 0 or at.shape[1] > 1024) return p.reject("--loop: a bridge tensor's shape");
++                const rank = at.shape[1];
++                h.seen += 1;
++                const bt = try h.get("workspace_entry.entry_b_t", .{}, .bf16, &.{ rank, wide });
++                const norm = try h.a.alloc(f32, 2 * wide);
++                scale.fill(&h, try h.get("workspace_entry.norm_s.weight", .{}, .f32, &grid), norm[0..wide]);
++                scale.fill(&h, try h.get("workspace_entry.norm_a.weight", .{}, .f32, &grid), norm[wide..]);
++                const gates = try h.a.alloc(f32, extra * 2 * wide);
++                for (0..extra) |i| {
++                    const row = gates[i * 2 * wide ..][0 .. 2 * wide];
++                    h.floats(try h.get("pass.{d}.workspace_entry.gs_tanh", .{i + 1}, .f32, &grid), row[0..wide]);
++                    h.floats(try h.get("pass.{d}.workspace_entry.gm", .{i + 1}, .f32, &grid), row[wide..]);
++                    if (meta.delta_rms_match) for (row[wide..]) |*v| {
++                        v.* = std.math.tanh(v.*);
++                    };
++                }
++                out.entry = try out.place(try h.turned(at), try h.turned(bt), norm, gates, rank, 2 * wide);
++                out.has_entry = true;
++            }
++            for (meta.mixers[0..meta.mixer_count]) |lid| {
++                var name: [96]u8 = undefined;
++                const at = file.get(try std.fmt.bufPrint(&name, "mixer.{d}.mix_a_t", .{lid})) orelse return p.reject("--loop: a bridge tensor is missing");
++                if (at.dtype != .bf16 or at.rank != 2 or at.shape[0] != wide or at.shape[1] == 0 or at.shape[1] % 4 != 0 or at.shape[1] > 1024) return p.reject("--loop: a bridge tensor's shape");
++                const rank = at.shape[1];
++                h.seen += 1;
++                const bt = try h.get("mixer.{d}.mix_b_t", .{lid}, .bf16, &.{ rank, wide });
++                const norm = try h.a.alloc(f32, wide);
++                scale.fill(&h, try h.get("mixer.{d}.norm.weight", .{lid}, .f32, &grid), norm);
++                const gates = try h.a.alloc(f32, extra * 2 * wide);
++                for (0..extra) |i| {
++                    const row = gates[i * 2 * wide ..][0 .. 2 * wide];
++                    h.floats(try h.get("pass.{d}.mixer.{d}.one_plus_dkappa", .{ i + 1, lid }, .f32, &grid), row[0..wide]);
++                    h.floats(try h.get("pass.{d}.mixer.{d}.gamma", .{ i + 1, lid }, .f32, &grid), row[wide..]);
++                    if (meta.delta_rms_match) {
++                        for (row[0..wide]) |*v| v.* = 1.0 + std.math.tanh(v.* - 1.0);
++                        for (row[wide..]) |*v| v.* = std.math.tanh(v.*);
++                    }
++                }
++                out.mixers[out.made] = try out.place(try h.turned(at), try h.turned(bt), norm, gates, rank, wide);
++                out.made += 1;
++            }
++            // The bundle may also hold each gate already through tanh; any other tensor is one this engine would drop.
++            for (file.names.keys()) |name| if (std.mem.endsWith(u8, name, ".gm_tanh") or std.mem.endsWith(u8, name, ".gamma_tanh") or std.mem.endsWith(u8, name, ".one_plus_dkappa_tanh")) {
++                h.seen += 1;
++            };
++            if (h.seen != file.names.count()) return p.reject("--loop: the bundle holds a tensor this engine does not run");
++            return out;
++        }
++        fn place(l: *Self, a_rows: []const u16, b_rows: []const u16, norm: []const f32, gates: []const f32, rank: usize, inputs: usize) !Bridge {
++            const b = l.backend;
++            const ba = try b.upload(std.mem.sliceAsBytes(a_rows));
++            errdefer b.release(ba);
++            const bb = try b.upload(std.mem.sliceAsBytes(b_rows));
++            errdefer b.release(bb);
++            const bn = try b.upload(std.mem.sliceAsBytes(norm));
++            errdefer b.release(bn);
++            const bg = try b.upload(std.mem.sliceAsBytes(gates));
++            return .{ .a = ba, .b = bb, .norm = bn, .gates = bg, .rank = rank, .inputs = inputs };
++        }
++        /// The owner has drained its queue.
++        pub fn deinitDrained(l: *Self) void {
++            if (l.has_entry) l.drop(l.entry);
++            for (l.mixers[0..l.made]) |m| l.drop(m);
++            l.* = undefined;
++        }
++        fn drop(l: *Self, m: Bridge) void {
++            inline for (.{ "a", "b", "norm", "gates" }) |field| l.backend.release(@field(m, field));
++        }
++        pub fn bytes(l: *const Self) usize {
++            var n: usize = 0;
++            if (l.has_entry) n += l.entry.a.length() + l.entry.b.length() + l.entry.norm.length() + l.entry.gates.length();
++            for (l.mixers[0..l.made]) |m| n += m.a.length() + m.b.length() + m.norm.length() + m.gates.length();
++            return n;
++        }
++    };
++}
++
++test "Qwen4 loop shape: evaluations map to stored layers and passes" {
++    const t = std.testing;
++    const s: Shape = .{ .depth = 3, .core_start = 12, .core_end = 28 };
++    try t.expectEqual(@as(usize, 72), s.total(40));
++    try t.expectEqual(@as(usize, 11), s.physical(11));
++    try t.expectEqual(@as(usize, 12), s.physical(12));
++    try t.expectEqual(@as(usize, 27), s.physical(27));
++    try t.expectEqual(@as(usize, 12), s.physical(28));
++    try t.expectEqual(@as(usize, 27), s.physical(59));
++    try t.expectEqual(@as(usize, 28), s.physical(60));
++    try t.expectEqual(@as(usize, 39), s.physical(71));
++    try t.expectEqual(@as(?usize, null), s.pass(11));
++    try t.expectEqual(@as(?usize, 0), s.pass(12));
++    try t.expectEqual(@as(?usize, 2), s.pass(59));
++    try t.expectEqual(@as(?usize, null), s.pass(60));
++    const one: Shape = .{ .depth = 1, .core_start = 12, .core_end = 28 };
++    for (0..40) |i| try t.expectEqual(i, one.physical(i));
++}
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index b42db3ee..5e912ae6 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -22,6 +22,7 @@ pub fn Gpu(comptime M: type) type {
+     const cap = 128;
+     const chunks = @import("metal_chunks.zig");
+     const Chunks = chunks.Kernels(M);
++    const LoopKernels = @import("metal_loop.zig").Kernels(M);
+     const lanes_ = @import("metal_lanes.zig");
+     const Lanes = lanes_.Lanes(M);
+     return struct {
+@@ -48,6 +49,8 @@ pub fn Gpu(comptime M: type) type {
+         /// so a resumed prompt reads the same arithmetic as a fresh one.
+         prompt: bool = false,
+         enter: ?M.Pipeline = null,
++        /// A looped model's bridge kernels, loaded only under --loop.
++        bridges: ?LoopKernels = null,
+         pair: ?M.Pipeline = null,
+         mean: ?M.Pipeline = null,
+         rms: ?M.Pipeline = null,
+@@ -133,6 +136,7 @@ pub fn Gpu(comptime M: type) type {
+             if (g.sums) |b| g.backend.release(b);
+             if (g.mean) |p| p.deinit();
+             if (g.enter) |p| p.deinit();
++            if (g.bridges) |*k| k.deinit();
+             if (g.pair) |p| p.deinit();
+             if (g.lanes) |*l| l.deinit();
+             if (g.rms) |p| p.deinit();
+@@ -152,6 +156,32 @@ pub fn Gpu(comptime M: type) type {
+         pub fn submit(g: *Self) !void {
+             try g.backend.commands.?.submit();
+         }
++        pub fn loadLoop(g: *Self) !void {
++            if (g.bridges == null) g.bridges = try LoopKernels.load(g.backend.device);
++        }
++        fn loopParams(g: *const Self, rows: usize, rank: usize, width: usize, column: usize, flags: u32) LoopKernels.Params {
++            return .{ .rows = @intCast(rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .rank = @intCast(rank), .width = @intCast(width), .column = @intCast(column), .flags = flags, .eps = 1e-6 };
++        }
++        /// One looped bridge: `norms` are (source, scale row offset) pairs normed side by side into scratch, projected
++        /// down through `a` and applied with `b` and the pass's gates. `base` is the anchor (entry) or `out` (mixer).
++        pub fn loopBridge(g: *Self, scratch: *Scratch, bridge: anytype, pass: usize, entry: bool, flags: u32, base: Tensor, prev: Tensor, out: Tensor) !void {
++            const k = &(g.bridges orelse return error.Qwen4LoopMissing);
++            const wide = g.c.wide();
++            if (base.width != wide or prev.width != wide or out.width != wide or base.rows != out.rows or prev.rows != out.rows or base.kind != .bf16 or prev.kind != .bf16 or out.kind != .bf16 or pass == 0) return error.Qwen4HcGeometry;
++            const rows = out.rows;
++            const mark = scratch.used;
++            defer scratch.rewind(mark) catch unreachable;
++            const cat = try scratch.take(rows, bridge.inputs, .bf16);
++            const mid = try scratch.take(rows, bridge.rank, .bf16);
++            const e = try g.encoder();
++            // The last exit's normed streams; an entry also norms the anchor beside them.
++            k.encodeNorm(e, g.loopParams(rows, bridge.rank, bridge.inputs, 0, 0), .{ .buffer = prev.buffer, .offset = prev.offset }, .{ .buffer = bridge.norm }, .{ .buffer = cat.buffer, .offset = cat.offset });
++            if (entry) k.encodeNorm(e, g.loopParams(rows, bridge.rank, bridge.inputs, wide, 0), .{ .buffer = base.buffer, .offset = base.offset }, .{ .buffer = bridge.norm, .offset = wide * 4 }, .{ .buffer = cat.buffer, .offset = cat.offset });
++            k.encodeDown(e, g.loopParams(rows, bridge.rank, bridge.inputs, 0, 0), .{ .buffer = cat.buffer, .offset = cat.offset }, .{ .buffer = bridge.a }, .{ .buffer = mid.buffer, .offset = mid.offset });
++            k.encodeApply(e, g.loopParams(rows, bridge.rank, wide, 0, flags | @as(u32, if (entry) LoopKernels.entry else 0)), .{ .buffer = base.buffer, .offset = base.offset }, .{ .buffer = prev.buffer, .offset = prev.offset }, .{ .buffer = mid.buffer, .offset = mid.offset }, .{ .buffer = bridge.b }, .{ .buffer = bridge.norm }, .{ .buffer = bridge.gates, .offset = (pass - 1) * 2 * wide * 4 }, .{ .buffer = out.buffer, .offset = out.offset });
++        }
++        pub const loop_scaled = LoopKernels.scaled;
++        pub const loop_matched = LoopKernels.matched;
+         /// Hand the encoded part of a long forward to the device and keep encoding: the queue runs buffers in order.
+         pub fn flush(g: *Self) !void {
+             try g.backend.commands.?.submit();
+diff --git a/zig/src/families/qwen4/metal_loop.zig b/zig/src/families/qwen4/metal_loop.zig
+new file mode 100644
+index 00000000..c4633c0e
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_loop.zig
+@@ -0,0 +1,63 @@
++//! The loop bridges on Metal: three kernels, encoded on the engine's compute session in forward order.
++const std = @import("std");
++pub fn Kernels(comptime M: type) type {
++    return struct {
++        const Self = @This();
++        pub const View = struct { buffer: M.Buffer, offset: usize = 0 };
++        pub const Params = extern struct { rows: u32, hidden: u32, streams: u32, rank: u32, width: u32, column: u32, flags: u32, eps: f32 };
++        pub const entry: u32 = 1;
++        pub const scaled: u32 = 2;
++        pub const matched: u32 = 4;
++        norm: M.Pipeline,
++        down: M.Pipeline,
++        apply: M.Pipeline,
++        pub fn load(device: M.Device) !Self {
++            const lib = try M.Library.fromSource(device, @embedFile("../../../kernels/metal/core/loop_bridge.metal"), M.CompileOptions.mlx());
++            defer lib.deinit();
++            const norm = try M.Pipeline.init(device, lib, "tf_loop_norm", false);
++            errdefer norm.deinit();
++            const down = try M.Pipeline.init(device, lib, "tf_loop_down", false);
++            errdefer down.deinit();
++            const apply = try M.Pipeline.init(device, lib, "tf_loop_apply", false);
++            errdefer apply.deinit();
++            // The sums' order is fixed by 8 simdgroups of 32 a threadgroup.
++            for ([_]M.Pipeline{ norm, apply }) |p| if (p.maxThreads() < 256 or p.simdWidth() != 32) return error.Qwen4LoopThreads;
++            if (down.simdWidth() != 32) return error.Qwen4LoopThreads;
++            return .{ .norm = norm, .down = down, .apply = apply };
++        }
++        /// The owner drains its queue before releasing pipelines referenced by earlier encoders.
++        pub fn deinit(k: *Self) void {
++            k.norm.deinit();
++            k.down.deinit();
++            k.apply.deinit();
++            k.* = undefined;
++        }
++        /// y[row, p.column ..][0 .. streams hidden] = each stream of x normed under `w`; y's rows are p.width wide.
++        pub fn encodeNorm(k: *const Self, e: M.ComputeEncoder, p: Params, x: View, w: View, y: View) void {
++            e.setPipeline(k.norm);
++            e.setBuffer(x.buffer, x.offset, 0);
++            e.setBuffer(w.buffer, w.offset, 1);
++            e.setBuffer(y.buffer, y.offset, 2);
++            e.setBytes(std.mem.asBytes(&p), 3);
++            e.dispatchGroups(M.Size.of(p.streams, p.rows, 1), M.Size.of(256, 1, 1));
++            e.barrier();
++        }
++        /// mid[rows, rank] = x[rows, p.width] a^T, `a` as [rank][p.width].
++        pub fn encodeDown(k: *const Self, e: M.ComputeEncoder, p: Params, x: View, a: View, mid: View) void {
++            e.setPipeline(k.down);
++            e.setBuffer(x.buffer, x.offset, 0);
++            e.setBuffer(a.buffer, a.offset, 1);
++            e.setBuffer(mid.buffer, mid.offset, 2);
++            e.setBytes(std.mem.asBytes(&p), 3);
++            e.dispatchGroups(M.Size.of(p.rank, p.rows, 1), M.Size.of(32, 1, 1));
++            e.barrier();
++        }
++        pub fn encodeApply(k: *const Self, e: M.ComputeEncoder, p: Params, base: View, prev: View, mid: View, b: View, norm: View, gates: View, out: View) void {
++            e.setPipeline(k.apply);
++            for ([_]View{ base, prev, mid, b, norm, gates, out }, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
++            e.setBytes(std.mem.asBytes(&p), 7);
++            e.dispatchGroups(M.Size.of(p.streams, p.rows, 1), M.Size.of(256, 1, 1));
++            e.barrier();
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/native_admission.zig b/zig/src/families/qwen4/native_admission.zig
+index f7b868e8..edb53f99 100644
+--- a/zig/src/families/qwen4/native_admission.zig
++++ b/zig/src/families/qwen4/native_admission.zig
+@@ -38,6 +38,11 @@ pub const Options = struct {
+     budget: u64,
+     config_digest: ?[32]u8 = null,
+     prompt_window: usize = 0,
++    /// --loop: a looped-depth adapter's folder, and the passes to run (null: the adapter's own).
++    loop_dir: ?[]const u8 = null,
++    loop_depth: ?u32 = null,
++    /// Set by the engine once the adapter is read: a looped forward keeps two more residual copies and bridge rows.
++    looped: bool = false,
+     pub fn promptRows(o: Options) usize {
+         return @max(o.window, o.prompt_window);
+     }
+@@ -60,7 +65,7 @@ pub const Plan = struct {
+         // A prompt window is one stream's alone and may be wider than every stream's verify rows together.
+         const most = @max(rows, o.promptRows());
+         // Temporary tensors are bounded for one layer; finishLayer reuses them only after its residual write.
+-        var columns = try std.math.mul(usize, c.wide(), 64);
++        var columns = try std.math.mul(usize, c.wide(), if (o.looped) 70 else 64);
+         for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth(), c.topk * c.expert_width, c.shared_width, c.experts }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
+         columns = try std.math.add(usize, columns, c.vocab);
+         var scratch = try std.math.mul(usize, try std.math.mul(usize, most, columns), 2);
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 6ff187ed..be60afd3 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -11,6 +11,8 @@ pub fn refusal(o: anytype) ?[]const u8 {
+     if (o.mtp_confidence != null) return "Qwen4: --mtp-confidence is unsupported; the depth rule prices each draft";
+     if (o.mtp_drafts != null and (std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text"))) return "Qwen4: --mtp-drafts needs a routed checkpoint that stores its draft head";
+     if (o.slide) return "Qwen4: --slide is unsupported";
++    if (o.loop == null and o.loops != null) return "Qwen4: --loop-depth (--loops) needs --loop DIR, a looped-depth adapter's folder";
++    if (o.loop != null and o.drafter != null) return "Qwen4: --loop serves with the checkpoint's own draft head or --no-drafts; a --drafter's taps are not defined across passes";
+     if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
+     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
+     if (o.speed_up != null or o.policy.len != 0) return "Qwen4: --speed-up and --policy are unsupported";
+@@ -109,6 +111,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 }
+                 var options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .prompt_window = if (comptime @hasField(E.Gpu, "prompt")) 2048 else 0, .streams = streams, .budget = room - cache - draw };
+                 options.config_digest = digest;
++                options.loop_dir = o.loop;
++                options.loop_depth = if (o.loop != null) o.loops else null;
+                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
+                     if (err == error.Qwen4PathDoesNotFit and !o.lanes_fixed) continue;
+                     return err;
+diff --git a/zig/src/native/metal.zig b/zig/src/native/metal.zig
+index 22e34012..f7bdf99f 100644
+--- a/zig/src/native/metal.zig
++++ b/zig/src/native/metal.zig
+@@ -150,6 +150,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+         return null;
+     }
+     if (@import("save_admission.zig").refused(io, o.dir, problem)) return null;
++    if (o.loop != null and !(std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text") or (std.mem.eql(u8, o.model_type, "qwen4_exp") and @import("qwen4_metal.zig").ownsRouted(a, io, o.dir)))) {
++        problem.* = "--loop loads a looped-depth adapter for Qwen4-35B-A3B: this Metal engine runs none; serve without it";
++        return null;
++    }
+     if (std.mem.eql(u8, o.model_type, "kimi_k3") or std.mem.eql(u8, o.model_type, "kimi_k31"))
+         return @import("kimi_metal.zig").open(a, gpa, io, o, problem);
+     if (std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text")) return @import("qwen4_metal.zig").open(a, gpa, io, o, problem);
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index d4ed82db..ad8bbe89 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -143,6 +143,8 @@ pub const flags = [_]Flag{
+     .{ .name = "--device", .native = cuda_build },
+     .{ .name = "--segments", .native = cuda_build },
+     .{ .name = "--loops", .native = cuda_build }, // a looped model's recurrent passes (Dory: 1 to 4)
++    .{ .name = "--loop", .path = true, .native = true }, // a looped-depth adapter's folder (Qwen4-35B-A3B)
++    .{ .name = "--loop-depth", .native = true }, // its passes over the core (default: the adapter's own)
+     // the native server's own: shared prompt states (a harness) kept on disk for later sessions and servers
+     .{ .name = "--learn", .kind = .store_true, .native = true },
+     .{ .name = "--learn-dir", .path = true, .native = true },
+@@ -454,6 +456,7 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
+         .device = args.device,
+         .segments = args.segments,
+         .loops = args.loops,
++        .loop = args.loop,
+         .precision = args.precision,
+         .embedding_residency = args.embedding_residency,
+         .mtp_drafts = args.mtp_drafts,
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index ed9cc08e..ece26403 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -93,6 +93,7 @@ pub const Args = struct {
+     backend: []const u8 = "auto",
+     device: ?u32 = null,
+     segments: ?u32 = null,
++    loop: ?[]const u8 = null, // a looped-depth adapter's folder (Qwen4-35B-A3B); --loop-depth sets `loops`
+     loops: ?u32 = null, // passes over a looped model's recurrent block (null: the checkpoint's own)
+     precision: ?api.Precision = null, // an NVFP4 checkpoint's math on CUDA: NVIDIA's own (checkpoint) or full precision
+     embedding_residency: ?api.EmbeddingResidency = null,
+diff --git a/zig/src/server/cli_gpu_flags.zig b/zig/src/server/cli_gpu_flags.zig
+index 32ee368c..e1a9770c 100644
+--- a/zig/src/server/cli_gpu_flags.zig
++++ b/zig/src/server/cli_gpu_flags.zig
+@@ -18,7 +18,7 @@ pub fn cudaFlag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *U
+         out.precision = std.meta.stringToEnum(api.Precision, v) orelse return fail(u, a, "argument --precision: checkpoint or full: '{s}'", .{v});
+     } else if (std.mem.eql(u8, name, "--device")) {
+         out.device = std.math.cast(u32, try int(u, a, name, v)) orelse return fail(u, a, "argument --device: a GPU ordinal from 0: '{s}'", .{v});
+-    } else if (std.mem.eql(u8, name, "--rope-yarn")) out.rope_yarn = try float(u, a, name, v) else if (std.mem.eql(u8, name, "--loops")) out.loops = std.math.cast(u32, try int(u, a, name, v)) orelse return fail(u, a, "argument --loops: a count from 1: '{s}'", .{v}) else if (std.mem.eql(u8, name, "--segments")) {
++    } else if (std.mem.eql(u8, name, "--rope-yarn")) out.rope_yarn = try float(u, a, name, v) else if (std.mem.eql(u8, name, "--loop")) out.loop = v else if (std.mem.eql(u8, name, "--loops") or std.mem.eql(u8, name, "--loop-depth")) out.loops = std.math.cast(u32, try int(u, a, name, v)) orelse return fail(u, a, "argument --loops: a count from 1: '{s}'", .{v}) else if (std.mem.eql(u8, name, "--segments")) {
+         const n = try int(u, a, name, v);
+         out.segments = if (n >= 1) @intCast(@min(n, std.math.maxInt(u32))) else return fail(u, a, "argument --segments: a count from 1: '{s}'", .{v});
+     } else return false;
+-- 
+2.43.0
+
